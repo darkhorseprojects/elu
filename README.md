@@ -78,10 +78,10 @@ zig build bench -Doptimize=ReleaseFast
 ## Releases
 
 Branch pushes and pull requests run formatting, tests, and a CLI smoke test.
-Pushing a version tag such as `v0.2.0` also publishes CLI archives and SHA-256
+Pushing a version tag such as `v0.1.0` publishes CLI archives and SHA-256
 checksums for Linux (x86-64, ARM64, and RISC-V 64), macOS (Intel and Apple Silicon),
-and Windows (x86-64). Keep the CLI version in `src/host.zig` in sync with the tag.
+and Windows (x86-64). The tag must match the version in `build.zig.zon`.
 
 ## Contributing
 
-Keep core minimal: add to `std/*.elu` rather than adding core opcodes or syntax aliases. Format with `zig fmt build.zig src/ tests/ bench/` and verify `zig build test` passes with zero leaks before submitting.
+Keep core minimal: add to `std/*.elu` rather than adding core opcodes or syntax aliases. Format with `zig fmt build.zig build.zig.zon src/ tests/ bench/` and verify `zig build test` passes with zero leaks before submitting.

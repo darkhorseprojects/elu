@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
         .unwind_tables = if (optimize == .small) .none else null,
         .single_threaded = optimize == .small,
     });
+    host_mod.addAnonymousImport("elu_package", .{ .root_source_file = b.path("build.zig.zon") });
     addStdImports(b, host_mod);
 
     const exe = b.addExecutable(.{ .name = "elu", .root_module = host_mod });

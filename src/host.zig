@@ -559,7 +559,7 @@ pub fn main(init: std.process.Init.Minimal) void {
 
     var nb0: [20]u8 = undefined;
     var nb1: [20]u8 = undefined;
-    if (args.len <= 1) return writeParts(&hc, &.{ "elu 0.2.0 (Zig ", builtin.zig_version_string, ")\nusage: elu [file.elu | expr | test [file.elu]]\n" });
+    if (args.len <= 1) return writeParts(&hc, &.{ "elu " ++ @import("elu_package").version ++ " (Zig ", builtin.zig_version_string, ")\nusage: elu [file.elu | expr | test [file.elu]]\n" });
     if (std.mem.eql(u8, args[1], "test")) {
         if (args.len > 2) {
             const src = os.readFile(&hc, args[2], arena, 4 * 1024 * 1024) catch return;
