@@ -2,7 +2,11 @@
 
 Elu is a small, statically typed, embeddable programming language that compiles straight to native machine code in a single pass with no bytecode or interpreter. Built around atoms, bit-packed nodes, and capability-isolated machines, it runs untrusted code safely with strict fuel and memory budgets, zero ambient I/O, and portable state checkpoints.
 
-## Example
+<br clear="all">
+
+---
+
+### Example
 
 Allocate a vector, fill it with squares, and sum it using flat `let` bindings and implicit bodies:
 
