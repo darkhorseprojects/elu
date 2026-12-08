@@ -1,0 +1,16 @@
+# std/http.elu - HTTP/1.1 client over std/net
+[let net   [import :std :net]]
+[let bytes [import :std :bytes]]
+[let cat   [get bytes :concat]]
+
+[node
+  :get [lambda [host text port u16 path text]
+    [let req [cast [cat [cat [cast "GET " [vec u8]] [cast path [vec u8]]]
+                        [cat [cat [cast " HTTP/1.1\r\nHost: " [vec u8]] [cast host [vec u8]]]
+                             [cast "\r\nConnection: close\r\n\r\n" [vec u8]]]] text]]
+    [let sock [[get net :connect] host port]]
+    [[get net :write] sock req]
+    [let resp [[get net :read] sock 65536]]
+    [[get net :close] sock]
+    resp
+    text]]

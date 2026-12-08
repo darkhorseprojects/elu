@@ -1,0 +1,15 @@
+# std/net.elu - TCP networking via host :net/*
+[let net-connect [import :host :net/connect]]
+[let net-listen  [import :host :net/listen]]
+[let net-accept  [import :host :net/accept]]
+[let net-read    [import :host :net/read]]
+[let net-write   [import :host :net/write]]
+[let net-close   [import :host :net/close]]
+
+[node
+  :connect net-connect
+  :listen  net-listen
+  :accept  net-accept
+  :read    net-read
+  :write   net-write
+  :close   net-close]

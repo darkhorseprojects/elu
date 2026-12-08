@@ -1,0 +1,20 @@
+# std/sys.elu - Stdio, args, process execution, environment, and clocks via host :sys/* and :proc/*
+[let sys-write     [import :host :sys/write]]
+[let sys-read-line [import :host :sys/read-line]]
+[let sys-args      [import :host :sys/args]]
+[let sys-env       [import :host :sys/env]]
+[let sys-now       [import :host :sys/now]]
+[let sys-mono      [import :host :sys/monotonic]]
+[let sys-sleep     [import :host :sys/sleep]]
+[let proc-run      [import :host :proc/run]]
+
+[node
+  :print        sys-write
+  :println      [lambda [s text] [sys-write s] [sys-write "\n"] void]
+  :read-line    sys-read-line
+  :args         sys-args
+  :env          sys-env
+  :now-ns       sys-now
+  :monotonic-ns sys-mono
+  :sleep-ns     sys-sleep
+  :proc/run     proc-run]

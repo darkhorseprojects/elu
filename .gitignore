@@ -1,0 +1,19 @@
+# Zig caches and build output
+.zig-cache/
+zig-cache/
+zig-out/
+zig-pkg/
+/dist/
+
+# Local editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local environment files
+.env
+.env.*
+!.env.example

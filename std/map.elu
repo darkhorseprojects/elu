@@ -1,0 +1,77 @@
+# std/map.elu - Open-addressing hash map with automatic rehashing
+[type Map [node :occ [vec u8] :keys [vec i64] :vals [vec i64] :count u64 :tomb u64]]
+
+[let hash [lambda [k i64 cap u64]
+  [% [bxor [cast k u64] [shr [cast k u64] 33]] cap]
+  u64]]
+
+[let new [lambda [cap u64]
+  [let n [if [<= 8 cap] cap 8]]
+  [node :occ [vec n 0 u8] :keys [vec n 0 i64] :vals [vec n 0 i64] :count 0 :tomb 0]
+  Map]]
+
+[let insert-raw [lambda [m Map k i64 v i64]
+  [let occ  [get m :occ]]
+  [let keys [get m :keys]]
+  [let vals [get m :vals]]
+  [let cap  [len occ]]
+  [let probe [lambda [i u64]
+    [let st [get occ i]]
+    [cond [[= st 1] [cond [[= [get keys i] k] [set vals i v] m] [else [probe [% [+ i 1] cap]]]]] [else [set occ i 1] [set keys i k] [set vals i v] [node :occ occ :keys keys :vals vals :count [+ [get m :count] 1] :tomb [get m :tomb]]]]
+    Map]]
+  [probe [hash k cap]]
+  Map]]
+
+[let rehash [lambda [m Map new-cap u64]
+  [let occ     [get m :occ]]
+  [let keys    [get m :keys]]
+  [let vals    [get m :vals]]
+  [let old-cap [len occ]]
+  [let loop [lambda [i u64 nm Map]
+    [if [< i old-cap] [if [= [get occ i] 1] [loop [+ i 1] [insert-raw nm [get keys i] [get vals i]]] [loop [+ i 1] nm]] nm]
+    Map]]
+  [loop 0 [new new-cap]]
+  Map]]
+
+[let get-or [lambda [m Map k i64 def i64]
+  [let occ  [get m :occ]]
+  [let keys [get m :keys]]
+  [let vals [get m :vals]]
+  [let cap  [len occ]]
+  [let probe [lambda [i u64 steps u64]
+    [cond [[<= cap steps] def] [else [let st [get occ i]] [cond [[= st 0] def] [[= st 1] [if [= [get keys i] k] [get vals i] [probe [% [+ i 1] cap] [+ steps 1]]]] [else [probe [% [+ i 1] cap] [+ steps 1]]]]]]
+    i64]]
+  [probe [hash k cap] 0]
+  i64]]
+
+[let put [lambda [m Map k i64 v i64]
+  [let cap  [len [get m :occ]]]
+  [let used [+ [get m :count] [get m :tomb]]]
+  [let m2   [if [<= [* cap 7] [* [+ used 1] 10]] [rehash m [* cap 2]] m]]
+  [insert-raw m2 k v]
+  Map]]
+
+[let remove [lambda [m Map k i64]
+  [let occ  [get m :occ]]
+  [let keys [get m :keys]]
+  [let vals [get m :vals]]
+  [let cap  [len occ]]
+  [let probe [lambda [i u64 steps u64]
+    [cond [[<= cap steps] m] [else [let st [get occ i]] [cond [[= st 0] m] [[= st 1] [cond [[= [get keys i] k] [set occ i 2] [node :occ occ :keys keys :vals vals :count [- [get m :count] 1] :tomb [+ [get m :tomb] 1]]] [else [probe [% [+ i 1] cap] [+ steps 1]]]]] [else [probe [% [+ i 1] cap] [+ steps 1]]]]]]
+    Map]]
+  [probe [hash k cap] 0]
+  Map]]
+
+[node
+  :new new
+  :get get-or
+  :set put
+  :remove remove
+  :tests [node
+    [node :name "map-rehash-and-lookup" :fn [lambda []
+      [let fill [lambda [i i64 cur Map]
+        [if [< i 20] [fill [+ i 1] [put cur i [* i 10]]] cur]
+        Map]]
+      [let m [fill 0 [new 8]]]
+      [if [= [get-or m 15 -1] 150] [= [get-or [remove m 15] 15 -1] -1] false]
+      bool]]]]

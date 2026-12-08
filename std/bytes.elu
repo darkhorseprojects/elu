@@ -1,0 +1,45 @@
+# std/bytes.elu - Byte slicing, concat, endian I/O, and hex
+[let slice [lambda [b [vec u8] s u64 e u64]
+  [copy [vec [- e s] 0 u8] 0 b s [- e s]]
+  [vec u8]]]
+
+[let concat [lambda [a [vec u8] b [vec u8]]
+  [let out [vec [+ [len a] [len b]] 0 u8]]
+  [copy out 0 a 0 [len a]]
+  [copy out [len a] b 0 [len b]]
+  out
+  [vec u8]]]
+
+[let hex-encode [lambda [data [vec u8]]
+  [let out [vec [* [len data] 2] 0 u8]]
+  [let loop [lambda [i u64]
+    [cond [[< i [len data]] [let b [get data i]] [let hi [shr b 4]] [let lo [band b 15]] [set out [* i 2] [if [< hi 10] [+ hi 48] [+ hi 87]]] [set out [+ [* i 2] 1] [if [< lo 10] [+ lo 48] [+ lo 87]]] [loop [+ i 1]]] [else out]]
+    [vec u8]]]
+  [loop 0]
+  [vec u8]]]
+
+[let hex-decode [lambda [data [vec u8]]
+  [let n [/ [len data] 2]]
+  [let out [vec n 0 u8]]
+  [let loop [lambda [i u64]
+    [cond [[< i n] [let c0 [get data [* i 2]]] [let c1 [get data [+ [* i 2] 1]]] [let h [if [<= c0 57] [- c0 48] [- c0 87]]] [let l [if [<= c1 57] [- c1 48] [- c1 87]]] [set out i [bor [shl h 4] l]] [loop [+ i 1]]] [else out]]
+    [vec u8]]]
+  [loop 0]
+  [vec u8]]]
+
+[node
+  :slice slice
+  :concat concat
+  :read-u32le [lambda [b [vec u8] off u64]
+    [bor [bor [cast [get b off] u32] [shl [cast [get b [+ off 1]] u32] 8]]
+         [bor [shl [cast [get b [+ off 2]] u32] 16] [shl [cast [get b [+ off 3]] u32] 24]]]
+    u32]
+  :hex/encode hex-encode
+  :hex/decode hex-decode
+  :tests [node
+    [node :name "hex-roundtrip" :fn [lambda []
+      [let raw [cast "hi" [vec u8]]]
+      [let enc [hex-encode raw]]
+      [let dec [hex-decode enc]]
+      [if [= [cast enc text] "6869"] [= [cast dec text] "hi"] false]
+      bool]]]]

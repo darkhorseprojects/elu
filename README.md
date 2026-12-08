@@ -1,0 +1,87 @@
+<img src="assets/elu-wordmark.svg" alt="Elu" height="200" align="left">
+
+Elu is a small, statically typed, embeddable programming language that compiles straight to native machine code in a single pass with no bytecode or interpreter. Built around atoms, bit-packed nodes, and capability-isolated machines, it runs untrusted code safely with strict fuel and memory budgets, zero ambient I/O, and portable state checkpoints.
+
+## Example
+
+Allocate a vector, fill it with squares, and sum it using flat `let` bindings and implicit bodies:
+
+```elu
+[let a [vec 10 0 i64]]
+[let fill [lambda [i u64]
+  [when [< i [len a]]
+    [set a i [* [cast i i64] [cast i i64]]]
+    [fill [+ i 1]]]
+  void]]
+[let sum [lambda [j u64 acc i64]
+  [if [< j [len a]] [sum [+ j 1] [+ acc [get a j]]] acc]
+  i64]]
+[fill 0]
+[sum 0 0]
+```
+
+Raw-string compilation with attenuated authority and core isolated machines (`` `...` `` is verbatim source text; only bindings passed in `env` are visible):
+
+```elu
+[let h [spawn `[+ x 2]` [node :x 40] 10000 65536]]
+[let r [step h 10000]]
+[cast [get r :val] i64]
+```
+
+- Language reference & safety model: [SPEC.md](SPEC.md)
+- Compiler and runtime internals: [COMPILER.md](COMPILER.md)
+
+## Compiler
+
+Single-pass compilation emits linked executable native x86-64 (SysV/Win64), AArch64 (AAPCS64), or RISC-V 64 (RV64GC) machine code directly from source with no AST, no bytecode IR, and no interpreter—using direct typed C-ABI runtime calls and native continuations.
+
+```mermaid
+flowchart LR
+    src["Source (.elu)"] --> comp["Single-pass compiler (src/compile.zig)"]
+    comp --> emit["Unified native emitter (src/emit.zig)"]
+    emit --> jit["Native x86-64 / AArch64 / RISC-V 64"]
+    jit -->|"scalar, field & loop ops"| run["Machine execution + fuel check"]
+    jit -->|"heap / calls / SIMD (rtOp)"| ops["Runtime ops + GC (src/ops.zig, src/heap.zig)"]
+    ops --> jit
+```
+
+## Building and Running
+
+Requires Zig 0.17.1:
+
+```sh
+zig build -Doptimize=ReleaseSmall
+```
+
+Run expressions, files, or in-file tests:
+
+```sh
+./zig-out/bin/elu "[+ 40 2]"
+./zig-out/bin/elu path/to/file.elu
+./zig-out/bin/elu test
+./zig-out/bin/elu test path/to/file.elu
+```
+
+Cross-compile with `-Dtarget`:
+
+```sh
+zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSmall
+```
+
+## Testing and Benchmarks
+
+```sh
+zig build test
+zig build bench -Doptimize=ReleaseFast
+```
+
+## Releases
+
+Branch pushes and pull requests run formatting, tests, and a CLI smoke test.
+Pushing a version tag such as `v0.2.0` also publishes CLI archives and SHA-256
+checksums for Linux (x86-64, ARM64, and RISC-V 64), macOS (Intel and Apple Silicon),
+and Windows (x86-64). Keep the CLI version in `src/host.zig` in sync with the tag.
+
+## Contributing
+
+Keep core minimal: add to `std/*.elu` rather than adding core opcodes or syntax aliases. Format with `zig fmt build.zig src/ tests/ bench/` and verify `zig build test` passes with zero leaks before submitting.

@@ -1,0 +1,18 @@
+# std/task.elu - Real cooperative scheduler over core isolated child machines
+[type StepResult [node :status symbol :val any]]
+
+[node
+  :run [lambda [code text fuel u64 bytes u64 quantum u64]
+    [let h [spawn code nil fuel bytes]]
+    [let poll [lambda []
+      [let r [step h quantum]]
+      [case [get r :status] [:ready [poll]] [else r]]
+      StepResult]]
+    [poll]
+    StepResult]
+  :tests [node
+    [node :name "spawn-and-step" :fn [lambda []
+      [let h [spawn `[+ 20 22]` nil 10000 65536]]
+      [let r [step h 10000]]
+      [case [get r :status] [:done [= [cast [get r :val] i64] 42]] [else false]]
+      bool]]]]

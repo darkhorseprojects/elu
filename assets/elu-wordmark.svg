@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 535.38 260" role="img" aria-label="Elu">
+  <style>
+    .elu-text { fill: #000; }
+    @media (prefers-color-scheme: dark) {
+      .elu-text { fill: #fff; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="a" gradientUnits="userSpaceOnUse" x1="28" y1="14" x2="127" y2="245">
+      <stop stop-color="#abeb99"/><stop offset=".45" stop-color="#91dc7b"/><stop offset=".72" stop-color="#69ca4e"/><stop offset="1" stop-color="#3f9d2f"/>
+    </linearGradient>
+    <linearGradient id="b" href="#a">
+      <stop stop-color="#91dc7b"/><stop offset=".48" stop-color="#69ca4e"/><stop offset=".82" stop-color="#3f9d2f"/><stop offset="1" stop-color="#206217"/>
+    </linearGradient>
+    <linearGradient id="c" href="#a">
+      <stop stop-color="#69ca4e"/><stop offset=".38" stop-color="#3f9d2f"/><stop offset=".6" stop-color="#206217"/><stop offset=".77" stop-color="#11430c"/><stop offset="1" stop-color="#092306"/>
+    </linearGradient>
+    <linearGradient id="d" href="#a">
+      <stop stop-color="#91dc7b"/><stop offset=".5" stop-color="#69ca4e"/><stop offset=".73" stop-color="#54b43f"/><stop offset="1" stop-color="#206217"/>
+    </linearGradient>
+    <clipPath id="s"><path d="M94 12C76 48 17 137 17 187c0 34 25 57 61 57s64-24 64-58c0-39-37-86-48-121-6-19-5-39 0-53Z"/></clipPath>
+  </defs>
+  <g clip-path="url(#s)">
+    <path fill="url(#a)" d="M0 0h160v260H0Z"/>
+    <path fill="url(#d)" d="M0 204l48-47h112v103H0Z"/>
+    <path fill="url(#b)" d="M94 12C77 52 60 111 48 157c5 23 15 44 30 58l3 45h79V0H94Z"/>
+    <path fill="url(#c)" d="M94 12C89 33 84 53 87 75s21 51 21 72c0 25-14 48-30 68l3 45h79V0H94Z"/>
+    <path fill="#11430c" d="M78 215l82-45v90H78Z"/>
+  </g>
+  <g class="elu-text" aria-label="ELU">
+    <path d="M176 197.873H274.135V170.512H209.535V139.733H269.1V112.942H209.535V83.683H274.23V56.322H176Z"/>
+    <path d="M291.805 197.873H384.525V170.512H325.34V56.322H291.805Z"/>
+    <path d="M458.625 199.678C494.25 199.678 518.38 179.252 518.38 147.618V56.322H484.845V144.863C484.845 159.778 474.3 170.417 458.625 170.417C443.14 170.417 432.5 159.778 432.5 144.863V56.322H398.965V147.618C398.965 179.252 422.81 199.678 458.625 199.678Z"/>
+  </g>
+</svg>

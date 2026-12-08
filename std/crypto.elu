@@ -1,0 +1,28 @@
+# std/crypto.elu - Cryptographic and non-cryptographic hashes
+[let sha256  [import :host :crypto/sha256]]
+[let entropy [import :host :sys/entropy]]
+
+[node
+  :sha256       sha256
+  :random-bytes entropy
+  :fnv1a [lambda [data [vec u8]]
+    [let loop [lambda [i u64 h u64]
+      [if [< i [len data]] [loop [+ i 1] [* [bxor h [cast [get data i] u64]] 1099511628211]] h]
+      u64]]
+    [loop 0 14695981039346656037]
+    u64]
+  :siphash [lambda [k0 u64 k1 u64 data [vec u8]]
+    [let loop [lambda [i u64 v0 u64 v1 u64]
+      [if [< i [len data]] [loop [+ i 1] [bxor v0 [* [cast [get data i] u64] 1099511628211]] [bxor v1 [shl v0 13]]] [bxor v0 v1]]
+      u64]]
+    [loop 0 [bxor k0 8317987319222330741] [bxor k1 7237128888997146477]]
+    u64]
+  :constant-time-eq [lambda [a [vec u8] b [vec u8]]
+    [cond [[= [len a] [len b]] [let loop [lambda [i u64 diff u8]
+          [if [< i [len a]] [loop [+ i 1] [bor diff [bxor [get a i] [get b i]]]] [= diff 0]]
+          bool]] [loop 0 0]] [else false]]
+    bool]
+  :tests [node
+    [node :name "sha256" :fn [lambda []
+      [= [sha256 "abc"] "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]
+      bool]]]]

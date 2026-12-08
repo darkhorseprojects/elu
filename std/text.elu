@@ -1,0 +1,43 @@
+# std/text.elu - UTF-8 text search, integer formatting, and parsing
+[let starts-with [lambda [s text p text]
+  [cond [[< [len s] [len p]] false] [else [let loop [lambda [i u64]
+       [if [< i [len p]] [if [= [get s i] [get p i]] [loop [+ i 1]] false] true]
+       bool]] [loop 0]]]
+  bool]]
+
+[let ends-with [lambda [s text p text]
+  [cond [[< [len s] [len p]] false] [else [let off [- [len s] [len p]]] [let loop [lambda [i u64]
+       [if [< i [len p]] [if [= [get s [+ off i]] [get p i]] [loop [+ i 1]] false] true]
+       bool]] [loop 0]]]
+  bool]]
+
+[let find [lambda [s text sub text]
+  [cond [[= [len sub] 0] 0] [[< [len s] [len sub]] -1] [else [let loop [lambda [i u64]
+       [cond [[<= [+ i [len sub]] [len s]] [let eq [lambda [j u64]
+             [if [< j [len sub]] [if [= [get s [+ i j]] [get sub j]] [eq [+ j 1]] false] true]
+             bool]] [if [eq 0] [cast i i64] [loop [+ i 1]]]] [else -1]]
+       i64]] [loop 0]]]
+  i64]]
+
+[let format-int [lambda [n i64]
+  [cond [[= n 0] "0"] [else [let buf [vec 24 0 u8]] [let neg [< n 0]] [let v0 [cast [if neg [- 0 n] n] u64]] [let loop [lambda [v u64 pos u64]
+       [cond [[< 0 v] [set buf pos [cast [+ 48 [% v 10]] u8]] [loop [/ v 10] [- pos 1]]] [else [cond [neg [set buf pos 45] [copy [vec [- 24 pos] 0 u8] 0 buf pos [- 24 pos]]] [else [copy [vec [- 23 pos] 0 u8] 0 buf [+ pos 1] [- 23 pos]]]]]]
+       [vec u8]]] [cast [loop v0 23] text]]]
+  text]]
+
+[let parse-int [lambda [s text]
+  [cond [[= [len s] 0] 0] [else [let neg [= [get s 0] 45]] [let loop [lambda [i u64 acc i64]
+       [cond [[< i [len s]] [let b [get s i]] [if [<= 48 b] [if [<= b 57] [loop [+ i 1] [+ [* acc 10] [cast [- b 48] i64]]] acc] acc]] [else [if neg [- 0 acc] acc]]]
+       i64]] [loop [if neg 1 0] 0]]]
+  i64]]
+
+[node
+  :starts-with starts-with
+  :ends-with ends-with
+  :find find
+  :format-int format-int
+  :parse-int parse-int
+  :tests [node
+    [node :name "format-parse-int" :fn [lambda []
+      [if [= [format-int -12345] "-12345"] [if [= [parse-int "-12345"] -12345] [if [= [find "hello world" "world"] 6] [starts-with "hello" "he"] false] false] false]
+      bool]]]]

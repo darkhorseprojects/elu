@@ -1,0 +1,15 @@
+# std/dev.elu - In-file testing helpers
+[let sys [import :std :sys]]
+[type Case [node :name text :fn [fn [] bool]]]
+
+[node
+  :assert [lambda [cond bool] [if cond true [fail :assert]] bool]
+  :test   [lambda [name text f [fn [] bool]] [node :name name :fn f] Case]
+  :run [lambda [ts [vec Case]]
+    [let loop [lambda [i u64 passed u64]
+      [cond [[< i [len ts]] [let t [get ts i]] [cond [[[get t :fn]] [[get sys :print] "PASS\n"] [loop [+ i 1] [+ passed 1]]] [else [[get sys :print] "FAIL\n"] [fail :test_failed]]]] [else passed]]
+      u64]]
+    [loop 0 0]
+    u64]
+  :tests [node
+    [node :name "assert" :fn [lambda [] [if [= 2 2] true [fail :assert]] bool]]]]
