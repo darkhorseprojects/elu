@@ -1,10 +1,28 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const elu = @import("elu.zig");
 const ty = @import("type.zig");
 const heap = @import("heap.zig");
 
 pub const TypeId = ty.TypeId;
-pub const Op = enum(u8) { add, sub, mul, div, band, bor, bxor, rem, shl, shr, eq, lt, le };
+pub const Op = enum(u8) {
+    add,
+    sub,
+    mul,
+    div,
+    band,
+    bor,
+    bxor,
+    rem,
+    shl,
+    shr,
+    eq,
+    lt,
+    le,
+    pub fn toCond(self: Op, uns: bool) Cond {
+        return if (self == .eq) .eq else if (self == .lt) (if (uns) .ult else .lt) else (if (uns) .ule else .le);
+    }
+};
 pub const Cond = enum(u4) {
     eq = 0,
     ne = 1,
@@ -34,99 +52,181 @@ const Arch = switch (builtin.cpu.arch) {
 };
 
 pub const ExecCtx = extern struct { credit: i64, result: u64 = 0, resume_ptr: usize = 0, resume_off: u64 = 0, machine: *anyopaque };
+comptime {
+    std.debug.assert(@sizeOf(ExecCtx) == 40);
+    std.debug.assert(@offsetOf(ExecCtx, "credit") == 0);
+    std.debug.assert(@offsetOf(ExecCtx, "result") == 8);
+    std.debug.assert(@offsetOf(ExecCtx, "resume_ptr") == 16);
+    std.debug.assert(@offsetOf(ExecCtx, "resume_off") == 24);
+    std.debug.assert(@offsetOf(ExecCtx, "machine") == 32);
+}
 pub const NativeFn = *const fn (*ExecCtx, [*]u64) callconv(.c) u32;
+pub const YieldKind = enum(u8) { entry, fuel, call };
+pub const YieldPoint = struct { off: u32 = 0, kind: YieldKind = .fuel, live_refs: u256 = 0, init_slots: u256 = 0, ret_slot: u32 = std.math.maxInt(u32) };
+pub const Import = struct { space: []const u8, name: []const u8, src: []const u8 };
+
+pub const CodeUnit = struct {
+    rt: *elu.Runtime,
+    arena: std.heap.ArenaAllocator,
+    page: []align(heap.PAGE) u8 = &.{},
+    fns: []const *Fn = &.{},
+    imports: []const Import = &.{},
+    refs: u32 = 1,
+    budget_used: usize = 0,
+    budget_max: usize = std.math.maxInt(usize),
+    root_src: []const u8 = "",
+    env_graph: []const u8 = "",
+    expected: ?TypeId = null,
+    has_ext_bindings: bool = false,
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = uAlloc, .resize = uResize, .remap = std.mem.Allocator.noRemap, .free = uFree };
+    fn uAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *CodeUnit = @ptrCast(@alignCast(ctx));
+        if (self.byteSize() +| len > self.budget_max) return null;
+        const p = self.rt.gpa.rawAlloc(len, alignment, ra) orelse return null;
+        self.budget_used += len;
+        return p;
+    }
+    fn uResize(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *CodeUnit = @ptrCast(@alignCast(ctx));
+        if (new_len > mem.len and self.byteSize() +| (new_len - mem.len) > self.budget_max) return false;
+        if (!self.rt.gpa.rawResize(mem, alignment, new_len, ra)) return false;
+        self.budget_used = self.budget_used + new_len - mem.len;
+        return true;
+    }
+    fn uFree(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *CodeUnit = @ptrCast(@alignCast(ctx));
+        self.rt.gpa.rawFree(mem, alignment, ra);
+        self.budget_used -|= mem.len;
+    }
+
+    pub fn create(rt: *elu.Runtime, max_bytes: usize) !*CodeUnit {
+        if (@sizeOf(CodeUnit) > max_bytes) return error.OutOfMemory;
+        const u = try rt.gpa.create(CodeUnit);
+        u.* = .{ .rt = rt, .arena = undefined, .budget_used = @sizeOf(CodeUnit), .budget_max = max_bytes };
+        u.arena = std.heap.ArenaAllocator.init(.{ .ptr = @ptrCast(u), .vtable = &vtable });
+        rt.live_units += 1;
+        return u;
+    }
+    pub fn byteSize(self: *const CodeUnit) usize {
+        return self.budget_used + self.page.len;
+    }
+    pub fn retain(self: *CodeUnit) void {
+        self.refs += 1;
+    }
+    pub fn release(self: *CodeUnit) void {
+        self.refs -= 1;
+        if (self.refs > 0) return;
+        if (self.page.len > 0) {
+            self.rt.code_bytes -= self.page.len;
+            heap.vmRelease(self.page);
+        }
+        self.rt.live_units -= 1;
+        const gpa = self.rt.gpa;
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+};
+
 pub const Fn = struct {
     sig: TypeId,
     code: []u8,
     slots: []const TypeId,
     captures: []const TypeId,
     src: []const u8 = "",
-    yield_offs: []const u32 = &.{},
+    origin: []const u8 = "",
+    name: []const u8 = "",
+    src_line: u32 = 1,
+    yields: []const YieldPoint = &.{},
     fn_idx: u32 = 0,
-    slab_fns: []const *Fn = &.{},
+    unit: *CodeUnit,
     pub fn call(self: *const Fn, ctx: *ExecCtx, slots: [*]u64) u32 {
         return @as(NativeFn, @ptrCast(@alignCast(self.code.ptr)))(ctx, slots);
     }
     pub fn yieldIdx(self: *const Fn, off: u32) ?u32 {
-        return if (std.mem.indexOfScalar(u32, self.yield_offs, off)) |i| @intCast(i) else null;
+        for (self.yields, 0..) |y, i| if (y.off == off) return @intCast(i);
+        return null;
     }
 };
 
-pub const CodePool = struct {
-    gpa: std.mem.Allocator,
-    pages: std.ArrayList([]align(heap.PAGE) u8) = .empty,
-    pub fn deinit(self: *CodePool) void {
-        for (self.pages.items) |p| heap.vmRelease(p);
-        self.pages.deinit(self.gpa);
-    }
-    pub fn publish(self: *CodePool, bytes: []const u8) ![]align(heap.PAGE) u8 {
-        const page = try heap.vmAlloc(bytes.len, true);
-        errdefer heap.vmRelease(page);
-        @memcpy(page[0..bytes.len], bytes);
-        try heap.vmProtect(page, true);
-        try self.pages.append(self.gpa, page);
-        return page;
-    }
-};
-
-pub const Slab = struct {
-    gpa: std.mem.Allocator,
+pub const Stage = struct {
+    alloc: std.mem.Allocator,
+    unit: *CodeUnit,
     buf: std.ArrayList(u8) = .empty,
     fns: std.ArrayList(struct { f: *Fn, off: usize }) = .empty,
-    pub fn deinit(self: *Slab) void {
-        self.buf.deinit(self.gpa);
-        self.fns.deinit(self.gpa);
+    pub fn deinit(self: *Stage) void {
+        self.buf.deinit(self.alloc);
+        self.fns.deinit(self.alloc);
     }
-    pub fn add(self: *Slab, arena: std.mem.Allocator, sig: TypeId, bytes: []const u8, slots: []const TypeId, captures: []const TypeId, src: []const u8, yield_offs: []const u32) !*Fn {
-        while ((self.buf.items.len & 15) != 0) try self.buf.append(self.gpa, 0);
+    pub fn add(self: *Stage, sig: TypeId, bytes: []const u8, slots: []const TypeId, captures: []const TypeId, src: []const u8, origin: []const u8, name: []const u8, src_line: u32, yields: []const YieldPoint) !*Fn {
+        while ((self.buf.items.len & 15) != 0) try self.buf.append(self.alloc, 0);
         const off = self.buf.items.len;
-        try self.buf.appendSlice(self.gpa, bytes);
-        const f = try arena.create(Fn);
-        f.* = .{ .sig = sig, .code = &.{}, .slots = slots, .captures = captures, .src = try arena.dupe(u8, src), .yield_offs = yield_offs };
-        try self.fns.append(self.gpa, .{ .f = f, .off = off });
+        try self.buf.appendSlice(self.alloc, bytes);
+        const a = self.unit.arena.allocator();
+        const f = try a.create(Fn);
+        f.* = .{ .sig = sig, .code = &.{}, .slots = slots, .captures = captures, .src = try a.dupe(u8, src), .origin = if (origin.len > 0) try a.dupe(u8, origin) else "", .name = if (name.len > 0) try a.dupe(u8, name) else "", .src_line = src_line, .yields = yields, .unit = self.unit };
+        try self.fns.append(self.alloc, .{ .f = f, .off = off });
         return f;
     }
-    pub fn commit(self: *Slab, pool: *CodePool, arena: std.mem.Allocator) !void {
-        const page = try pool.publish(self.buf.items);
-        const fns_slice = try arena.alloc(*Fn, self.fns.items.len);
+    pub fn commit(self: *Stage, max_code_bytes: usize) !void {
+        const fns_slice = try self.unit.arena.allocator().alloc(*Fn, self.fns.items.len);
+        const need = std.mem.alignForward(usize, @max(self.buf.items.len, heap.PAGE), heap.PAGE);
+        if (self.unit.rt.code_bytes + need > max_code_bytes or self.unit.byteSize() +| need > self.unit.budget_max) return error.OutOfMemory;
+        const page = try heap.vmAlloc(self.buf.items.len, true);
+        errdefer heap.vmRelease(page);
+        @memcpy(page[0..self.buf.items.len], self.buf.items);
+        try heap.vmProtect(page, true);
         for (self.fns.items, 0..) |it, i| {
             it.f.code = page[it.off..];
             it.f.fn_idx = @intCast(i);
-            it.f.slab_fns = fns_slice;
             fns_slice[i] = it.f;
         }
+        self.unit.page = page;
+        self.unit.fns = fns_slice;
+        self.unit.rt.code_bytes += page.len;
+        std.debug.assert(self.unit.byteSize() <= self.unit.budget_max);
     }
 };
 
 pub const SlotLoc = union(enum) { mem, gpr: u8, fp: u8, imm: u64 };
 pub const Slot = struct { ty: TypeId, loc: SlotLoc };
-const Stub = struct { patch_off: usize, off: u32 = 0, add_back: u32 = 0, kind: enum { exit, cont, yield, loop } };
+const Stub = struct { patch_off: usize, yp: YieldPoint = .{}, kind: enum { exit, cont, yield, loop } };
 
 pub fn isFastScalar(types: *const ty.Table, t: TypeId) bool {
-    const d = types.descs.items[t];
-    return d.kind == .int or t == ty.F64 or t == ty.BOOL or t == ty.SYMBOL;
+    return types.descs.items[t].kind == .int or t == ty.F64 or t == ty.BOOL or t == ty.SYMBOL;
 }
 
 pub const Builder = struct {
-    gpa: std.mem.Allocator,
+    alloc: std.mem.Allocator,
     types: *const ty.Table,
     em: Arch.Emitter,
     slots: std.ArrayList(Slot) = .empty,
     nregs: [2]u8 = .{ 0, 0 },
     span_cost: u32 = 0,
     loop_off: usize = 0,
+    live_refs: u256 = 0,
+    param_refs: u256 = 0,
+    init_slots: u256 = 0,
+    param_init: u256 = 0,
     stubs: std.ArrayList(Stub) = .empty,
 
-    pub fn init(gpa: std.mem.Allocator, types: *const ty.Table) Builder {
-        return .{ .gpa = gpa, .types = types, .em = Arch.Emitter.init(gpa) };
+    pub fn init(alloc: std.mem.Allocator, types: *const ty.Table) Builder {
+        return .{ .alloc = alloc, .types = types, .em = Arch.Emitter.init(alloc) };
     }
     pub fn deinit(self: *Builder) void {
         self.em.deinit();
-        self.slots.deinit(self.gpa);
-        self.stubs.deinit(self.gpa);
+        self.slots.deinit(self.alloc);
+        self.stubs.deinit(self.alloc);
     }
     pub fn slotTy(self: *const Builder, s: u16) TypeId {
         return if (s == NONE) ty.NEVER else self.slots.items[s].ty;
+    }
+    pub fn markLive(self: *Builder, s: u16) void {
+        if (s >= self.slots.items.len) return;
+        const bit = @as(u256, 1) << @intCast(s);
+        self.init_slots |= bit;
+        const t = self.slots.items[s].ty;
+        if (self.types.isRef(t) and self.types.descs.items[t].kind != .opt) self.live_refs |= bit;
     }
     fn dstReg(self: *const Builder, dst: u16) u8 {
         return switch (self.slots.items[dst].loc) {
@@ -134,39 +234,37 @@ pub const Builder = struct {
             else => TMP0,
         };
     }
-    fn reloadParams(self: *Builder, n: usize) !void {
-        for (0..n) |i| switch (self.slots.items[i].loc) {
-            .gpr => |g| try self.em.slotMem(false, false, g, @intCast(i)),
-            .fp => |f| try self.em.slotMem(false, true, f, @intCast(i)),
-            else => {},
-        };
+    fn imm31(self: *const Builder, s: u16) ?i32 {
+        return if (self.slots.items[s].loc == .imm and self.slots.items[s].loc.imm <= 0x7fff_ffff) @intCast(self.slots.items[s].loc.imm) else null;
     }
     pub fn allocSlot(self: *Builder, t: TypeId) !u16 {
         if (self.slots.items.len >= MAX_SLOTS) return error.InvalidForm;
-        const idx: u16 = @intCast(self.slots.items.len);
         var l: SlotLoc = .mem;
         if (!self.types.isRef(t)) {
             const fp = t == ty.F64;
             const k: usize = @intFromBool(fp);
-            const cap: u8 = if (fp) Arch.fp_count else Arch.gpr_count;
-            if (self.nregs[k] < cap) {
+            if (self.nregs[k] < (if (fp) Arch.fp_count else Arch.gpr_count)) {
                 l = if (fp) .{ .fp = self.nregs[k] } else .{ .gpr = self.nregs[k] };
                 self.nregs[k] += 1;
             }
         }
-        try self.slots.append(self.gpa, .{ .ty = t, .loc = l });
-        return idx;
+        try self.slots.append(self.alloc, .{ .ty = t, .loc = l });
+        return @intCast(self.slots.items.len - 1);
     }
     pub fn allocImm(self: *Builder, t: TypeId, bits: u64) !u16 {
         if (self.slots.items.len >= MAX_SLOTS) return error.InvalidForm;
-        const idx: u16 = @intCast(self.slots.items.len);
-        try self.slots.append(self.gpa, .{ .ty = t, .loc = .{ .imm = bits } });
+        try self.slots.append(self.alloc, .{ .ty = t, .loc = .{ .imm = bits } });
         self.span_cost += 1;
-        return idx;
+        const s: u16 = @intCast(self.slots.items.len - 1);
+        self.init_slots |= @as(u256, 1) << @intCast(s);
+        return s;
     }
     pub fn begin(self: *Builder, nparams: usize) !void {
+        for (0..nparams) |i| self.markLive(@intCast(i));
+        self.param_refs = self.live_refs;
+        self.param_init = self.init_slots;
         try self.em.prologue();
-        try self.reloadParams(nparams);
+        try self.syncRange(false, nparams);
         self.loop_off = self.em.pos();
     }
     fn loadVal(self: *Builder, fp: bool, s: u16, tmp: u8) !u8 {
@@ -177,7 +275,7 @@ pub const Builder = struct {
                 break :blk tmp;
             },
             .mem => blk: {
-                try self.em.slotMem(false, fp, tmp, s);
+                try self.em.mem(false, fp, tmp, null, s);
                 break :blk tmp;
             },
         };
@@ -186,43 +284,46 @@ pub const Builder = struct {
         switch (self.slots.items[dst].loc) {
             .gpr => |g| try self.em.mov(false, g, r),
             .fp => |f| try self.em.mov(true, f, r),
-            else => try self.em.slotMem(true, fp, r, dst),
+            else => try self.em.mem(true, fp, r, null, dst),
         }
     }
-    pub fn syncAll(self: *Builder, store: bool) !void {
-        for (self.slots.items, 0..) |sl, i| switch (sl.loc) {
-            .gpr => |g| try self.em.slotMem(store, false, g, @intCast(i)),
-            .fp => |f| try self.em.slotMem(store, true, f, @intCast(i)),
+    fn syncRange(self: *Builder, store: bool, n: usize) !void {
+        for (self.slots.items[0..n], 0..) |sl, i| switch (sl.loc) {
+            .gpr => |g| try self.em.mem(store, false, g, null, @intCast(i)),
+            .fp => |f| try self.em.mem(store, true, f, null, @intCast(i)),
             .imm => |v| if (store) {
                 try self.em.movImm(false, TMP0, v);
-                try self.em.slotMem(true, false, TMP0, @intCast(i));
+                try self.em.mem(true, false, TMP0, null, @intCast(i));
             },
             .mem => {},
         };
+    }
+    pub fn flushCost(self: *Builder, extra: u32, kind: @FieldType(Stub, "kind"), refs: u256, inits: u256) !void {
+        const cost = self.span_cost + extra;
+        self.span_cost = 0;
+        if (cost > 0) try self.stubs.append(self.alloc, .{ .patch_off = try self.em.subCredit(cost), .yp = .{ .off = @intCast(self.em.pos()), .live_refs = refs, .init_slots = inits }, .kind = kind });
     }
     pub fn emitMov(self: *Builder, dst: u16, src: u16) !void {
         if (dst == src) return;
         self.span_cost += 1;
         const fp = self.slotTy(dst) == ty.F64;
         try self.storeVal(fp, dst, try self.loadVal(fp, src, TMP0));
+        self.markLive(dst);
     }
     pub fn emitBin(self: *Builder, op: Op, t: TypeId, a: u16, b: u16) !u16 {
-        if (self.span_cost >= 1024) {
-            const cost = self.span_cost;
-            self.span_cost = 0;
-            try self.stubs.append(self.gpa, .{ .patch_off = try self.em.subCredit(cost), .off = @intCast(self.em.pos()), .add_back = cost, .kind = .yield });
-        }
+        if (self.span_cost >= 1024) try self.flushCost(0, .yield, self.live_refs, self.init_slots);
         self.span_cost += 1;
         const dst = try self.allocSlot(t);
         const fp = t == ty.F64;
         const ra = try self.loadVal(fp, a, TMP0);
         const dr = self.dstReg(dst);
         if (fp) try self.em.fpAlu(op, dr, ra, try self.loadVal(true, b, TMP1)) else {
-            if (op != .mul and self.slots.items[b].loc == .imm and self.slots.items[b].loc.imm <= 0x7fff_ffff) try self.em.aluImm(op, dr, ra, @intCast(self.slots.items[b].loc.imm)) else try self.em.alu(op, dr, ra, try self.loadVal(false, b, TMP1));
+            if (op != .mul) if (self.imm31(b)) |im| try self.em.aluImm(op, dr, ra, im) else try self.em.alu(op, dr, ra, try self.loadVal(false, b, TMP1)) else try self.em.alu(op, dr, ra, try self.loadVal(false, b, TMP1));
             const dd = self.types.descs.items[t];
             if (dd.kind == .int and dd.bits < 64) try self.em.narrow(dr, dd.bits, dd.signed);
         }
         try self.storeVal(fp, dst, dr);
+        self.markLive(dst);
         return dst;
     }
     pub fn emitCmpCond(self: *Builder, op: Op, a: u16, b: u16) !Cond {
@@ -231,8 +332,7 @@ pub const Builder = struct {
         if (at == ty.F64) return self.em.fpCmp(try self.loadVal(true, a, TMP0), try self.loadVal(true, b, TMP1), op);
         const uns = self.types.descs.items[at].kind == .int and !self.types.descs.items[at].signed;
         const ra = try self.loadVal(false, a, TMP0);
-        if (self.slots.items[b].loc == .imm and self.slots.items[b].loc.imm <= 0x7fff_ffff) return self.em.cmpImm(ra, @intCast(self.slots.items[b].loc.imm), op, uns);
-        return self.em.cmp(ra, try self.loadVal(false, b, TMP1), op, uns);
+        return if (self.imm31(b)) |im| self.em.cmpImm(ra, im, op, uns) else self.em.cmp(ra, try self.loadVal(false, b, TMP1), op, uns);
     }
     pub fn emitCmp(self: *Builder, op: Op, a: u16, b: u16) !u16 {
         const cc = try self.emitCmpCond(op, a, b);
@@ -240,6 +340,7 @@ pub const Builder = struct {
         const dr = self.dstReg(dst);
         try self.em.cset(dr, cc);
         try self.storeVal(false, dst, dr);
+        self.markLive(dst);
         return dst;
     }
     pub fn emitLen(self: *Builder, obj: u16) !u16 {
@@ -248,6 +349,7 @@ pub const Builder = struct {
         const dr = self.dstReg(dst);
         try self.em.len32(dr, try self.loadVal(false, obj, TMP1));
         try self.storeVal(false, dst, dr);
+        self.markLive(dst);
         return dst;
     }
     pub fn emitFieldGet(self: *Builder, obj: u16, fi: u16, ft: TypeId) !u16 {
@@ -255,14 +357,15 @@ pub const Builder = struct {
         const dst = try self.allocSlot(ft);
         const fp = ft == ty.F64;
         const dr = self.dstReg(dst);
-        try self.em.fieldMem(false, fp, dr, try self.loadVal(false, obj, TMP1), fi);
+        try self.em.mem(false, fp, dr, try self.loadVal(false, obj, TMP1), fi);
         try self.storeVal(fp, dst, dr);
+        self.markLive(dst);
         return dst;
     }
     pub fn emitFieldSet(self: *Builder, obj: u16, fi: u16, val: u16) !u16 {
         self.span_cost += 1;
         const fp = self.slotTy(val) == ty.F64;
-        try self.em.fieldMem(true, fp, try self.loadVal(fp, val, TMP0), try self.loadVal(false, obj, TMP1), fi);
+        try self.em.mem(true, fp, try self.loadVal(fp, val, TMP0), try self.loadVal(false, obj, TMP1), fi);
         return obj;
     }
     pub fn emitBrFalse(self: *Builder, cs: u16) !usize {
@@ -270,80 +373,69 @@ pub const Builder = struct {
         return self.em.jccZero(try self.loadVal(false, cs, TMP0));
     }
     pub fn emitTailSelf(self: *Builder, args: []const u16) !void {
-        const cost = self.span_cost + @as(u32, @intCast(1 + args.len));
-        self.span_cost = 0;
-        try self.stubs.append(self.gpa, .{ .patch_off = try self.em.subCredit(cost), .add_back = cost, .kind = .loop });
         var conflict = false;
-        for (args, 0..) |ai, i| {
-            if (ai == i or std.meta.eql(self.slots.items[i].loc, self.slots.items[ai].loc)) continue;
-            for (args[i + 1 ..]) |aj| if (std.meta.eql(self.slots.items[i].loc, self.slots.items[aj].loc)) {
-                conflict = true;
-            };
-        }
-        if (conflict) {
-            for (args, 0..) |ai, i| {
-                const fp = self.slotTy(@intCast(i)) == ty.F64;
-                try self.em.slotMem(true, fp, try self.loadVal(fp, ai, TMP0), @intCast(i));
-            }
-            try self.reloadParams(args.len);
-        } else for (args, 0..) |ai, i| if (ai != i) {
-            const fp = self.slotTy(@intCast(i)) == ty.F64;
-            try self.storeVal(fp, @intCast(i), try self.loadVal(fp, ai, TMP0));
+        for (args, 0..) |ai, i| if (ai != i) for (args[i + 1 ..]) |aj| if (aj == i) {
+            conflict = true;
         };
-        self.em.patch(try self.em.jmp(), self.loop_off);
+        if (conflict) {
+            var tmps: [MAX_ARITY]u16 = undefined;
+            for (args, 0..) |ai, i| if (ai != i) {
+                tmps[i] = try self.allocSlot(self.slotTy(@intCast(i)));
+                try self.emitMov(tmps[i], ai);
+            };
+            for (args, 0..) |ai, i| if (ai != i) try self.emitMov(@intCast(i), tmps[i]);
+        } else for (args, 0..) |ai, i| if (ai != i) try self.emitMov(@intCast(i), ai);
+        try self.flushCost(1, .loop, self.param_refs, self.param_init);
+        try self.em.patch(try self.em.jmp(), self.loop_off);
     }
     pub fn emitRet(self: *Builder, slot: u16) !void {
-        const cost = self.span_cost + 1;
-        self.span_cost = 0;
-        try self.stubs.append(self.gpa, .{ .patch_off = try self.em.subCredit(cost), .off = @intCast(self.em.pos()), .add_back = cost, .kind = .yield });
+        try self.flushCost(1, .yield, self.live_refs, self.init_slots);
         const fp = self.slotTy(slot) == ty.F64;
         try self.em.retOk(try self.loadVal(fp, slot, TMP0), fp);
     }
-    pub fn emitRtCall(self: *Builder, fn_ptr: usize, a: u64, b: u64, c: u64, cost: u32, resumable: bool) !void {
-        const total = self.span_cost + cost;
-        self.span_cost = 0;
-        if (total > 0) try self.stubs.append(self.gpa, .{ .patch_off = try self.em.subCredit(total), .off = @intCast(self.em.pos()), .add_back = total, .kind = .yield });
-        try self.syncAll(true);
+    pub fn emitRtCall(self: *Builder, fn_ptr: usize, a: u64, b: u64, c: u64, cost: u32, resumable: bool, ret_slot: u32) !void {
+        try self.flushCost(cost, .yield, self.live_refs, self.init_slots);
+        try self.syncRange(true, self.slots.items.len);
         const ex = try self.em.callRt(fn_ptr, a, b, c);
-        try self.stubs.append(self.gpa, .{ .patch_off = ex, .off = @intCast(self.em.pos()), .kind = if (resumable) .cont else .exit });
-        try self.syncAll(false);
+        try self.stubs.append(self.alloc, .{ .patch_off = ex, .yp = .{ .off = @intCast(self.em.pos()), .kind = .call, .live_refs = self.live_refs, .init_slots = self.init_slots, .ret_slot = ret_slot }, .kind = if (resumable) .cont else .exit });
+        try self.syncRange(false, self.slots.items.len);
     }
-    pub fn finish(self: *Builder, arena: std.mem.Allocator, slab: *Slab, sig: TypeId, captures: []const TypeId, src: []const u8) !*Fn {
+    pub fn finish(self: *Builder, stage: *Stage, sig: TypeId, captures: []const TypeId, src: []const u8, origin: []const u8, name: []const u8, src_line: u32) !*Fn {
+        const arena = stage.unit.arena.allocator();
         const exit_off = self.em.pos();
         try self.em.epilogue();
         var loop_reload: u32 = 0;
         for (self.stubs.items) |st| if (st.kind == .loop) {
             loop_reload = @intCast(self.em.pos());
-            try self.syncAll(false);
-            self.em.patch(try self.em.jmp(), self.loop_off);
+            try self.syncRange(false, self.slots.items.len);
+            try self.em.patch(try self.em.jmp(), self.loop_off);
             break;
         };
-        var yoffs: std.ArrayList(u32) = .empty;
-        try yoffs.append(arena, 0);
+        var ypts: std.ArrayList(YieldPoint) = .empty;
+        try ypts.append(arena, .{ .off = 0, .kind = .entry, .live_refs = self.param_refs, .init_slots = self.param_init });
         for (self.stubs.items) |st| switch (st.kind) {
-            .exit => self.em.patch(st.patch_off, exit_off),
+            .exit => try self.em.patch(st.patch_off, exit_off),
             .cont => {
-                try yoffs.append(arena, st.off);
-                self.em.patch(st.patch_off, self.em.pos());
-                try self.em.storeResumeOff(st.off);
+                try ypts.append(arena, st.yp);
+                try self.em.patch(st.patch_off, self.em.pos());
+                try self.em.storeResumeOff(st.yp.off);
                 try self.em.epilogue();
             },
             .yield, .loop => {
                 const target: u32 = if (st.kind == .loop) loop_reload else blk: {
                     const r: u32 = @intCast(self.em.pos());
-                    try self.syncAll(false);
-                    self.em.patch(try self.em.jmp(), st.off);
+                    try self.syncRange(false, self.slots.items.len);
+                    try self.em.patch(try self.em.jmp(), st.yp.off);
                     break :blk r;
                 };
-                try yoffs.append(arena, target);
-                self.em.patch(st.patch_off, self.em.pos());
-                try self.em.addCredit(st.add_back);
-                try self.syncAll(true);
+                try ypts.append(arena, .{ .off = target, .kind = .fuel, .live_refs = st.yp.live_refs, .init_slots = st.yp.init_slots });
+                try self.em.patch(st.patch_off, self.em.pos());
+                try self.syncRange(true, self.slots.items.len);
                 try self.em.retYield(target);
             },
         };
         const stys = try arena.alloc(TypeId, self.slots.items.len);
         for (self.slots.items, 0..) |sl, i| stys[i] = sl.ty;
-        return slab.add(arena, sig, self.em.buf.items, stys, captures, src, yoffs.items);
+        return stage.add(sig, self.em.buf.items, stys, captures, src, origin, name, src_line, ypts.items);
     }
 };

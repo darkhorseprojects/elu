@@ -9,6 +9,7 @@
         "build.zig",
         "build.zig.zon",
         "COMPILER.md",
+        "LICENSE",
         "README.md",
         "SPEC.md",
         "src",

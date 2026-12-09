@@ -1,4 +1,5 @@
 # std/bytes.elu - Byte slicing, concat, endian I/O, and hex
+[type Bytes [vec u8]]
 [let slice [lambda [b [vec u8] s u64 e u64]
   [copy [vec [- e s] 0 u8] 0 b s [- e s]]
   [vec u8]]]
@@ -18,14 +19,31 @@
   [loop 0]
   [vec u8]]]
 
+[let hex-nib [lambda [c u8]
+  [cond
+    [[<= 48 c] [if [<= c 57] [- c 48] [cond
+      [[<= 65 c] [if [<= c 70] [- c 55] [cond
+        [[<= 97 c] [if [<= c 102] [- c 87] nil]]
+        [else nil]]]]
+      [else nil]]]]
+    [else nil]]
+  ?u8]]
+
 [let hex-decode [lambda [data [vec u8]]
-  [let n [/ [len data] 2]]
-  [let out [vec n 0 u8]]
-  [let loop [lambda [i u64]
-    [cond [[< i n] [let c0 [get data [* i 2]]] [let c1 [get data [+ [* i 2] 1]]] [let h [if [<= c0 57] [- c0 48] [- c0 87]]] [let l [if [<= c1 57] [- c1 48] [- c1 87]]] [set out i [bor [shl h 4] l]] [loop [+ i 1]]] [else out]]
-    [vec u8]]]
-  [loop 0]
-  [vec u8]]]
+  [cond [[= [% [len data] 2] 1] nil] [else
+    [let n [/ [len data] 2]]
+    [let out [vec n 0 u8]]
+    [let loop [lambda [i u64]
+      [cond [[< i n]
+        [if [let h [hex-nib [get data [* i 2]]]]
+          [if [let l [hex-nib [get data [+ [* i 2] 1]]]]
+            [cond [true [set out i [bor [shl h 4] l]] [loop [+ i 1]]] [else nil]]
+            nil]
+          nil]]
+        [else out]]
+      ?Bytes]]
+    [loop 0]]]
+  ?Bytes]]
 
 [node
   :slice slice
@@ -40,6 +58,9 @@
     [node :name "hex-roundtrip" :fn [lambda []
       [let raw [cast "hi" [vec u8]]]
       [let enc [hex-encode raw]]
-      [let dec [hex-decode enc]]
-      [if [= [cast enc text] "6869"] [= [cast dec text] "hi"] false]
+      [let ok1 [if [= [cast enc text] "6869"] [if [let dec [hex-decode enc]] [= [cast dec text] "hi"] false] false]]
+      [let ok2 [if [let dec [hex-decode [cast "4849" [vec u8]]]] [= [cast dec text] "HI"] false]]
+      [let ok3 [if [let _ [hex-decode [cast "686" [vec u8]]]] false true]]
+      [let ok4 [if [let _ [hex-decode [cast "zz" [vec u8]]]] false true]]
+      [if ok1 [if ok2 [if ok3 ok4 false] false] false]
       bool]]]]

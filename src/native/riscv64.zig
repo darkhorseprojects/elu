@@ -15,6 +15,7 @@ const alu_f7 = [_]u7{ 0, 0x20, 1, 0, 0, 0, 0 };
 const fp_f7 = [_]u7{ 1, 5, 9, 0x0d, 0, 0, 0 };
 const br_f3 = [_]u3{ 0, 1, 4, 5, 5, 4, 6, 7, 7, 6 };
 const br_swap = [_]bool{ false, false, false, false, true, true, false, false, true, true };
+const save_regs = [_]u5{ 18, 9, 8, 1 };
 
 pub const Emitter = struct {
     buf: std.ArrayList(u8) = .empty,
@@ -47,6 +48,9 @@ pub const Emitter = struct {
         const u: u32 = @as(u12, @bitCast(imm));
         try self.insn(((u >> 5) << 25) | (@as(u32, r2) << 20) | (@as(u32, r1) << 15) | (@as(u32, 3) << 12) | ((u & 0x1f) << 7) | 0x23);
     }
+    fn fmv(self: *Emitter, to_fp: bool, fr: u5, gr: u5) !void {
+        try self.rT(0x53, if (to_fp) fr else gr, 0, if (to_fp) gr else fr, 0, if (to_fp) 0x79 else 0x71);
+    }
     fn li64(self: *Emitter, rd: u5, val: u64) !void {
         const sv: i64 = @bitCast(val);
         if (sv >= -2048 and sv <= 2047) return self.iT(0x13, rd, 0, 0, @intCast(sv));
@@ -65,42 +69,31 @@ pub const Emitter = struct {
 
     pub fn prologue(self: *Emitter) !void {
         try self.iT(0x13, 2, 0, 2, -32);
-        try self.sT(2, 1, 24);
-        try self.sT(2, 8, 16);
-        try self.sT(2, 9, 8);
-        try self.sT(2, 18, 0);
+        for (save_regs, 0..) |r, i| try self.sT(2, r, @intCast(i * 8));
         try self.iT(0x13, 8, 0, 10, 0);
         try self.iT(0x13, 9, 0, 11, 0);
         try self.iT(0x03, 18, 3, 8, 0);
         try self.iT(0x03, 5, 3, 8, 16);
         const p = try self.bC(0, 5, 0);
         try self.iT(0x67, 0, 0, 5, 0);
-        self.patch(p, self.pos());
+        try self.patch(p, self.pos());
     }
     pub fn epilogue(self: *Emitter) !void {
-        try self.iT(0x03, 18, 3, 2, 0);
-        try self.iT(0x03, 9, 3, 2, 8);
-        try self.iT(0x03, 8, 3, 2, 16);
-        try self.iT(0x03, 1, 3, 2, 24);
+        for (save_regs, 0..) |r, i| try self.iT(0x03, r, 3, 2, @intCast(i * 8));
         try self.iT(0x13, 2, 0, 2, 32);
         try self.iT(0x67, 0, 0, 1, 0);
     }
-    fn memSlot(self: *Emitter, store: bool, fp: bool, reg: u8, base_hw: u5, idx: u16) !void {
-        const off: i12 = @intCast(idx * 8);
+    pub fn mem(self: *Emitter, store: bool, fp: bool, reg: u8, base: ?u8, idx: u16) !void {
+        const base_hw: u5 = if (base) |b| gpr(b) else 9;
+        const off: i12 = @intCast((if (base != null) idx + 2 else idx) * 8);
         if (!fp) return if (store) self.sT(base_hw, gpr(reg), off) else self.iT(0x03, gpr(reg), 3, base_hw, off);
         if (store) {
-            try self.rT(0x53, 5, 0, fpr(reg), 0, 0x71);
+            try self.fmv(false, fpr(reg), 5);
             try self.sT(base_hw, 5, off);
         } else {
             try self.iT(0x03, 5, 3, base_hw, off);
-            try self.rT(0x53, fpr(reg), 0, 5, 0, 0x79);
+            try self.fmv(true, fpr(reg), 5);
         }
-    }
-    pub fn slotMem(self: *Emitter, store: bool, fp: bool, reg: u8, slot: u16) !void {
-        return self.memSlot(store, fp, reg, 9, slot);
-    }
-    pub fn fieldMem(self: *Emitter, store: bool, fp: bool, reg: u8, base: u8, fi: u16) !void {
-        return self.memSlot(store, fp, reg, gpr(base), 2 + fi);
     }
     pub fn mov(self: *Emitter, fp: bool, dst: u8, src: u8) !void {
         if (fp) {
@@ -110,7 +103,7 @@ pub const Emitter = struct {
     pub fn movImm(self: *Emitter, fp: bool, dst: u8, val: u64) !void {
         if (!fp) return self.li64(gpr(dst), val);
         try self.li64(5, val);
-        try self.rT(0x53, fpr(dst), 0, 5, 0, 0x79);
+        try self.fmv(true, fpr(dst), 5);
     }
     pub fn alu(self: *Emitter, op: em.Op, dst: u8, a: u8, b: u8) !void {
         try self.rT(0x33, gpr(dst), alu_f3[@backingInt(op)], gpr(a), gpr(b), alu_f7[@backingInt(op)]);
@@ -132,7 +125,7 @@ pub const Emitter = struct {
         self.ca = gpr(a);
         self.cb = gpr(b);
         self.cfp = false;
-        return if (op == .eq) .eq else if (op == .lt) (if (uns) .ult else .lt) else (if (uns) .ule else .le);
+        return op.toCond(uns);
     }
     pub fn cmpImm(self: *Emitter, a: u8, imm: i32, op: em.Op, uns: bool) !em.Cond {
         try self.li64(6, @bitCast(@as(i64, imm)));
@@ -158,9 +151,8 @@ pub const Emitter = struct {
             if (cc == .ne) try self.iT(0x13, dr, 4, dr, 1);
             return;
         }
-        const uns = @backingInt(cc) >= 6;
         const swap = br_swap[@backingInt(cc)];
-        try self.rT(0x33, dr, if (uns) 3 else 2, if (swap) self.cb else self.ca, if (swap) self.ca else self.cb, 0);
+        try self.rT(0x33, dr, if (@backingInt(cc) >= 6) 3 else 2, if (swap) self.cb else self.ca, if (swap) self.ca else self.cb, 0);
         if (cc == .le or cc == .ule or cc == .ge or cc == .uge) try self.iT(0x13, dr, 4, dr, 1);
     }
     pub fn len32(self: *Emitter, dst: u8, src: u8) !void {
@@ -178,25 +170,29 @@ pub const Emitter = struct {
     pub fn jccZero(self: *Emitter, r: u8) !usize {
         return self.bC(0, gpr(r), 0);
     }
-    pub fn patch(self: *Emitter, off: usize, target: usize) void {
-        const d: u32 = @bitCast(@as(i32, @intCast(@as(isize, @intCast(target)) - @as(isize, @intCast(off)))));
+    pub fn patch(self: *Emitter, off: usize, target: usize) !void {
+        const disp = @as(isize, @intCast(target)) - @as(isize, @intCast(off));
         const cur = std.mem.readInt(u32, self.buf.items[off..][0..4], .little);
-        const w = if ((cur & 0x7f) == 0x6f) (cur & 0xfff) | (((d >> 20) & 1) << 31) | (((d >> 1) & 0x3ff) << 21) | (((d >> 11) & 1) << 20) | (((d >> 12) & 0xff) << 12) else (cur & 0x01fff07f) | (((d >> 12) & 1) << 31) | (((d >> 5) & 0x3f) << 25) | (((d >> 1) & 0xf) << 8) | (((d >> 11) & 1) << 7);
+        const is_j = (cur & 0x7f) == 0x6f;
+        const lim: isize = if (is_j) 1048576 else 4096;
+        if ((disp & 1) != 0 or disp < -lim or disp >= lim) return error.InvalidForm;
+        const d: u32 = @bitCast(@as(i32, @intCast(disp)));
+        const w = if (is_j) (cur & 0xfff) | (((d >> 20) & 1) << 31) | (((d >> 1) & 0x3ff) << 21) | (((d >> 11) & 1) << 20) | (((d >> 12) & 0xff) << 12) else (cur & 0x01fff07f) | (((d >> 12) & 1) << 31) | (((d >> 5) & 0x3f) << 25) | (((d >> 1) & 0xf) << 8) | (((d >> 11) & 1) << 7);
         std.mem.writeInt(u32, self.buf.items[off..][0..4], w, .little);
     }
     pub fn subCredit(self: *Emitter, n: u32) !usize {
-        try self.iT(0x13, 18, 0, 18, -@as(i12, @intCast(n)));
+        if (n <= 2048) try self.iT(0x13, 18, 0, 18, -@as(i12, @intCast(n))) else {
+            try self.li64(5, n);
+            try self.rT(0x33, 18, 0, 18, 5, 0x20);
+        }
         return self.bC(4, 18, 0);
-    }
-    pub fn addCredit(self: *Emitter, n: u32) !void {
-        try self.iT(0x13, 18, 0, 18, @intCast(n));
     }
     pub fn storeResumeOff(self: *Emitter, off: u32) !void {
         try self.li64(5, off);
         try self.sT(8, 5, 24);
     }
     pub fn retOk(self: *Emitter, src: u8, fp: bool) !void {
-        if (fp) try self.rT(0x53, 5, 0, fpr(src), 0, 0x71) else try self.iT(0x13, 5, 0, gpr(src), 0);
+        if (fp) try self.fmv(false, fpr(src), 5) else try self.iT(0x13, 5, 0, gpr(src), 0);
         try self.sT(8, 18, 0);
         try self.sT(8, 5, 8);
         try self.iT(0x13, 10, 0, 0, 0);
@@ -211,9 +207,7 @@ pub const Emitter = struct {
     pub fn callRt(self: *Emitter, fn_ptr: usize, a: u64, b: u64, c: u64) !usize {
         try self.sT(8, 18, 0);
         try self.iT(0x13, 10, 0, 8, 0);
-        try self.li64(11, a);
-        try self.li64(12, b);
-        try self.li64(13, c);
+        for ([_]u64{ a, b, c }, 11..) |v, i| try self.li64(@intCast(i), v);
         try self.li64(5, fn_ptr);
         try self.iT(0x67, 1, 0, 5, 0);
         try self.iT(0x03, 18, 3, 8, 0);

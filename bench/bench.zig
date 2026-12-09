@@ -10,10 +10,13 @@ fn median(vals: []u64) u64 {
 
 fn compileLambdaFn(rt: *elu.Runtime, src: []const u8) !*elu.Fn {
     const f = try rt.compile(src, null, &.{});
+    defer f.unit.release();
     const m = try rt.create(f, &.{}, .{ .fuel = 100_000, .bytes = 256 * 1024 });
     defer m.close();
     const res = try m.advance(100_000, null);
-    return @ptrFromInt(elu.heap.Arena.slots(res.done.bits)[0]);
+    const lf: *elu.Fn = @ptrFromInt(elu.heap.Arena.slots(res.done.bits)[0]);
+    lf.unit.retain();
+    return lf;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -31,11 +34,13 @@ pub fn main(init: std.process.Init) !void {
     var comp_times: [7]u64 = undefined;
     for (0..7) |r| {
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
-        _ = try rt.compile(sum_src, null, &.{});
+        const cf = try rt.compile(sum_src, null, &.{});
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+        cf.unit.release();
         comp_times[r] = @intCast(t1 - t0);
     }
     const sum_fn = try compileLambdaFn(&rt, sum_src);
+    defer sum_fn.unit.release();
     try out.print("compile-to-native (median 7): {d:.2} us\n", .{@as(f64, @floatFromInt(median(&comp_times))) / 1e3});
 
     var std_times: [7]u64 = undefined;
@@ -43,10 +48,12 @@ pub fn main(init: std.process.Init) !void {
         var r2 = try elu.Runtime.init(gpa);
         defer r2.deinit();
         var hc: host.HostCtx = .{ .io = io, .gpa = gpa };
-        defer hc.deinit();
         try host.registerAll(&r2, &hc);
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
-        for (host.std_modules) |mod| _ = try r2.compile(mod.src, null, &.{});
+        for (host.std_modules) |mod| {
+            const mf = try r2.compile(mod.src, null, &.{});
+            mf.unit.release();
+        }
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         std_times[r] = @intCast(t1 - t0);
     }
@@ -66,6 +73,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("30M int loop (native, median 7): {d:.2} ms\n", .{@as(f64, @floatFromInt(median(&int_times))) / 1e6});
 
     const flt_fn = try compileLambdaFn(&rt, "[let fsum [lambda [i i64 n i64 acc f64] [if [< i n] [fsum [+ i 1] n [+ acc 0.5]] acc] f64]] fsum");
+    defer flt_fn.unit.release();
     var flt_times: [7]u64 = undefined;
     for (0..7) |r| {
         const m = try rt.create(flt_fn, &.{ .{ .ty = ty.I64, .bits = 0 }, .{ .ty = ty.I64, .bits = N }, .{ .ty = ty.F64, .bits = @bitCast(@as(f64, 0.0)) } }, .{ .fuel = 1_000_000_000 });
@@ -79,6 +87,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("30M float loop (native, median 7): {d:.2} ms\n", .{@as(f64, @floatFromInt(median(&flt_times))) / 1e6});
 
     const br_fn = try compileLambdaFn(&rt, "[let br [lambda [i i64 n i64 acc i64] [if [< i n] [if [= [band i 1] 0] [br [+ i 1] n [+ acc i]] [br [+ i 1] n [- acc i]]] acc] i64]] br");
+    defer br_fn.unit.release();
     var br_times: [7]u64 = undefined;
     const NB: u64 = 10_000_000;
     for (0..7) |r| {
@@ -94,8 +103,9 @@ pub fn main(init: std.process.Init) !void {
 
     const vec_n: usize = 1_000_000;
     const vadd_fn = try compileLambdaFn(&rt, "[let vadd [lambda [d [vec f64] a [vec f64] b [vec f64] k i64] [cond [[< k 10] [+ d a b] [vadd d a b [+ k 1]]] [else d]] [vec f64]]] vadd");
+    defer vadd_fn.unit.release();
     const node_ty = try rt.types.internNode(ty.F64);
-    const vm = try rt.create(vadd_fn, &.{ .{ .ty = node_ty }, .{ .ty = node_ty }, .{ .ty = node_ty }, .{ .ty = ty.I64 } }, .{ .fuel = 1_000_000_000, .bytes = 64 * 1024 * 1024 });
+    const vm = try elu.Machine.initEmpty(&rt, .{ .fuel = 1_000_000_000, .bytes = 64 * 1024 * 1024 }, 0);
     defer vm.close();
     const ha = try vm.allocObj(node_ty, vec_n, vec_n * 8);
     const hb = try vm.allocObj(node_ty, vec_n, vec_n * 8);
@@ -111,10 +121,7 @@ pub fn main(init: std.process.Init) !void {
     var elu_simd: [7]u64 = undefined;
     var zig_simd: [7]u64 = undefined;
     for (0..7) |r| {
-        vm.state = .ready;
-        vm.frames.items.len = 0;
-        vm.slots.items.len = 0;
-        try vm.pushFrame(vadd_fn, 0, &.{ .{ .ty = node_ty, .bits = @intFromPtr(hd) }, .{ .ty = node_ty, .bits = @intFromPtr(ha) }, .{ .ty = node_ty, .bits = @intFromPtr(hb) }, .{ .ty = ty.I64, .bits = 0 } }, elu.machine.NONE_SLOT);
+        try vm.resetAndPush(vadd_fn, 0, &.{ .{ .ty = node_ty, .bits = @intFromPtr(hd) }, .{ .ty = node_ty, .bits = @intFromPtr(ha) }, .{ .ty = node_ty, .bits = @intFromPtr(hb) }, .{ .ty = ty.I64, .bits = 0 } });
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         _ = try vm.advance(1_000_000_000, null);
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;

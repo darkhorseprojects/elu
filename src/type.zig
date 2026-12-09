@@ -20,22 +20,79 @@ pub const Kind = enum(u8) { unit, bool, symbol, text, never, any, int, float, ha
 pub const Field = struct { name: []const u8 = "", ty: TypeId };
 pub const Desc = struct { kind: Kind, signed: bool = false, bits: u8 = 0, inner: TypeId = 0, fields: []const Field = &.{} };
 
-pub const Table = struct {
-    alloc: std.mem.Allocator,
-    descs: std.ArrayList(Desc) = .empty,
+const MAX_TYPES: usize = 65536;
+pub const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 
-    pub fn init(arena_alloc: std.mem.Allocator) !Table {
-        var t: Table = .{ .alloc = arena_alloc };
-        try t.descs.appendSlice(arena_alloc, &[_]Desc{
-            .{ .kind = .unit },                             .{ .kind = .bool, .bits = 1 },
-            .{ .kind = .symbol, .bits = 32 },               .{ .kind = .text },
-            .{ .kind = .never },                            .{ .kind = .any },
-            .{ .kind = .int, .signed = true, .bits = 64 },  .{ .kind = .int, .signed = false, .bits = 8 },
-            .{ .kind = .int, .signed = false, .bits = 16 }, .{ .kind = .int, .signed = false, .bits = 32 },
-            .{ .kind = .int, .signed = false, .bits = 64 }, .{ .kind = .float, .bits = 32 },
-            .{ .kind = .float, .bits = 64 },                .{ .kind = .handle, .bits = 64 },
-        });
+pub fn hasInner(d: Desc) bool {
+    return (d.kind == .node and d.fields.len == 0) or d.kind == .fn_type or d.kind == .opt;
+}
+
+pub fn normScalar(d: Desc, raw: u64) u64 {
+    return switch (d.kind) {
+        .unit, .never => 0,
+        .bool => raw & 1,
+        .int => if (d.bits >= 64) raw else if (d.signed) @bitCast(@as(i64, @bitCast(raw << @intCast(64 - d.bits))) >> @intCast(64 - d.bits)) else raw & ((@as(u64, 1) << @intCast(d.bits)) - 1),
+        .float => if (d.bits == 32) @as(u32, @truncate(raw)) else raw,
+        else => raw,
+    };
+}
+
+const DescCtx = struct {
+    pub fn hash(_: DescCtx, k: Desc) u32 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(&.{ @backingInt(k.kind), @intFromBool(k.signed), k.bits });
+        h.update(std.mem.asBytes(&k.inner));
+        for (k.fields) |f| {
+            h.update(std.mem.asBytes(&f.ty));
+            h.update(f.name);
+            h.update(&.{0xff});
+        }
+        return @truncate(h.final());
+    }
+    pub fn eql(_: DescCtx, a: Desc, b: Desc, _: usize) bool {
+        if (a.kind != b.kind or a.signed != b.signed or a.bits != b.bits or a.inner != b.inner or a.fields.len != b.fields.len) return false;
+        for (a.fields, b.fields) |fa, fb| if (fa.ty != fb.ty or !std.mem.eql(u8, fa.name, fb.name)) return false;
+        return true;
+    }
+};
+
+pub const Table = struct {
+    gpa: std.mem.Allocator,
+    map: std.ArrayHashMapUnmanaged(Desc, void, DescCtx, true) = .empty,
+    descs: struct { items: []Desc = &.{} } = .{},
+    meta_bytes: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator) !Table {
+        var t: Table = .{ .gpa = gpa };
+        errdefer t.deinit();
+        const builtins = [_]Desc{
+            .{ .kind = .unit },              .{ .kind = .bool, .bits = 1 },    .{ .kind = .symbol, .bits = 32 },              .{ .kind = .text },
+            .{ .kind = .never },             .{ .kind = .any },                .{ .kind = .int, .signed = true, .bits = 64 }, .{ .kind = .int, .bits = 8 },
+            .{ .kind = .int, .bits = 16 },   .{ .kind = .int, .bits = 32 },    .{ .kind = .int, .bits = 64 },                 .{ .kind = .float, .bits = 32 },
+            .{ .kind = .float, .bits = 64 }, .{ .kind = .handle, .bits = 64 },
+        };
+        for (builtins) |b| try t.map.putNoClobber(gpa, b, {});
+        t.descs.items = t.map.keys();
         return t;
+    }
+    pub fn deinit(self: *Table) void {
+        self.rollback(14);
+        self.map.deinit(self.gpa);
+    }
+    pub fn rollback(self: *Table, mark: usize) void {
+        while (self.map.count() > mark) {
+            const d = self.map.pop().?.key;
+            for (d.fields) |f| if (f.name.len > 0) {
+                self.meta_bytes -|= f.name.len;
+                self.gpa.free(f.name);
+            };
+            if (d.fields.len > 0) {
+                self.meta_bytes -|= d.fields.len * @sizeOf(Field);
+                self.gpa.free(d.fields);
+            }
+            self.meta_bytes -|= @sizeOf(Desc);
+        }
+        self.descs.items = self.map.keys();
     }
 
     pub fn isRef(self: *const Table, id: TypeId) bool {
@@ -44,17 +101,22 @@ pub const Table = struct {
             else => false,
         };
     }
-
+    pub fn isBoxedOpt(self: *const Table, id: TypeId) bool {
+        const d = self.descs.items[id];
+        return d.kind == .opt and (!self.isRef(d.inner) or self.descs.items[d.inner].kind == .opt);
+    }
+    pub fn objMatches(self: *const Table, expected: TypeId, actual: TypeId) bool {
+        const d = self.descs.items[expected];
+        return if (d.kind == .opt) (if (self.isBoxedOpt(expected)) actual == expected else actual == d.inner) else actual == expected;
+    }
     pub fn isVec(self: *const Table, id: TypeId) bool {
         const d = self.descs.items[id];
         return d.kind == .node and d.fields.len == 0;
     }
-
     pub fn isNumeric(self: *const Table, id: TypeId) bool {
         const k = self.descs.items[id].kind;
         return k == .int or k == .float;
     }
-
     pub fn bitWidth(self: *const Table, id: TypeId) u32 {
         const d = self.descs.items[id];
         return switch (d.kind) {
@@ -64,7 +126,6 @@ pub const Table = struct {
             else => 64,
         };
     }
-
     pub fn payloadLen(self: *const Table, oty: TypeId, length: u32) usize {
         const d = self.descs.items[oty];
         return switch (d.kind) {
@@ -81,65 +142,117 @@ pub const Table = struct {
         try cb(ctx, &v, st);
         std.mem.writeInt(u64, p[0..8], v, .little);
     }
-
-    pub fn forEachSlot(self: *const Table, comptime want: enum { ref, sym }, oty: TypeId, length: u32, pay: [*]u8, ctx: anytype, comptime cb: fn (@TypeOf(ctx), *u64, TypeId) anyerror!void) !void {
-        const match = struct {
-            fn ok(t: *const Table, id: TypeId) bool {
-                return if (want == .ref) t.isRef(id) else id == SYMBOL;
-            }
-        }.ok;
+    pub fn forEachSlot(self: *const Table, comptime want: enum { ref, sym, all }, oty: TypeId, length: u32, pay: [*]u8, ctx: anytype, comptime cb: fn (@TypeOf(ctx), *u64, TypeId) anyerror!void) !void {
         const d = self.descs.items[oty];
+        const match = struct {
+            fn f(t: *const Table, tid: TypeId) bool {
+                return want == .all or (if (want == .ref) t.isRef(tid) else tid == SYMBOL);
+            }
+        }.f;
         switch (d.kind) {
             .node => if (d.fields.len == 0) {
-                if (want == .ref and match(self, d.inner)) for (0..length) |i| try visitSlot(pay + i * 8, d.inner, ctx, cb);
-            } else {
-                for (d.fields, 0..) |f, i| if (match(self, f.ty)) try visitSlot(pay + i * 8, f.ty, ctx, cb);
-            },
+                if ((want == .ref or want == .all) and self.isRef(d.inner)) {
+                    for (0..length) |i| try visitSlot(pay + i * 8, d.inner, ctx, cb);
+                } else if ((want == .sym or want == .all) and d.inner == SYMBOL) {
+                    for (0..length) |i| {
+                        var v: u64 = std.mem.readInt(u32, pay[i * 4 ..][0..4], .little);
+                        try cb(ctx, &v, SYMBOL);
+                        std.mem.writeInt(u32, pay[i * 4 ..][0..4], @intCast(v), .little);
+                    }
+                }
+            } else for (d.fields, 0..) |f, i| if (match(self, f.ty)) try visitSlot(pay + i * 8, f.ty, ctx, cb),
             .any => if (match(self, length)) try visitSlot(pay, length, ctx, cb),
             .opt => if (match(self, d.inner)) try visitSlot(pay, d.inner, ctx, cb),
             .fn_type => if (want == .ref) {
                 const fp: *const @import("emit.zig").Fn = @ptrFromInt(std.mem.readInt(u64, pay[0..8], .little));
-                for (fp.captures, 0..) |ct, i| if (match(self, ct)) try visitSlot(pay + (1 + i) * 8, ct, ctx, cb);
+                for (fp.captures, 0..) |ct, i| if (self.isRef(ct)) try visitSlot(pay + (1 + i) * 8, ct, ctx, cb);
             },
             else => {},
         }
     }
 
-    pub fn internInt(self: *Table, signed: bool, bits: u8) !TypeId {
-        if (bits == 0 or bits > 64) return error.InvalidType;
-        for (self.descs.items, 0..) |d, i| if (d.kind == .int and d.signed == signed and d.bits == bits) return @intCast(i);
-        const id: TypeId = @intCast(self.descs.items.len);
-        try self.descs.append(self.alloc, .{ .kind = .int, .signed = signed, .bits = bits });
-        return id;
-    }
-
-    pub fn internNode(self: *Table, elem: TypeId) !TypeId {
-        return self.intern(.node, &.{}, elem);
-    }
-
-    pub fn internOpt(self: *Table, elem: TypeId) !TypeId {
-        return self.intern(.opt, &.{}, elem);
-    }
-
-    pub fn intern(self: *Table, kind: Kind, raw_fields: []const Field, inner: TypeId) !TypeId {
-        for (self.descs.items, 0..) |d, i| {
-            if (d.kind != kind or d.inner != inner or d.fields.len != raw_fields.len) continue;
-            var eq = true;
-            for (d.fields, raw_fields) |a, b| if (a.ty != b.ty or !std.mem.eql(u8, a.name, b.name)) {
-                eq = false;
-                break;
-            };
-            if (eq) return @intCast(i);
+    fn internKey(self: *Table, k: Desc) !TypeId {
+        if (self.map.getIndex(k)) |idx| return @intCast(idx);
+        if (self.map.count() >= MAX_TYPES) return error.OutOfMemory;
+        var add: usize = @sizeOf(Desc) + k.fields.len * @sizeOf(Field);
+        for (k.fields) |f| add += f.name.len;
+        if (self.meta_bytes + add > MAX_META_BYTES) return error.OutOfMemory;
+        var fs: []Field = &.{};
+        var done: usize = 0;
+        errdefer if (fs.len > 0) {
+            for (fs[0..done]) |f| if (f.name.len > 0) self.gpa.free(f.name);
+            self.gpa.free(fs);
+        };
+        if (k.fields.len > 0) {
+            fs = try self.gpa.alloc(Field, k.fields.len);
+            for (k.fields, 0..) |f, i| {
+                fs[i] = .{ .name = if (f.name.len > 0) try self.gpa.dupe(u8, f.name) else "", .ty = f.ty };
+                done += 1;
+            }
         }
-        const fs = try self.alloc.alloc(Field, raw_fields.len);
-        for (raw_fields, 0..) |f, i| fs[i] = .{ .name = if (f.name.len > 0) try self.alloc.dupe(u8, f.name) else "", .ty = f.ty };
-        const id: TypeId = @intCast(self.descs.items.len);
-        try self.descs.append(self.alloc, .{ .kind = kind, .inner = inner, .fields = fs });
-        return id;
+        var d = k;
+        d.fields = fs;
+        try self.map.putNoClobber(self.gpa, d, {});
+        self.descs.items = self.map.keys();
+        self.meta_bytes += add;
+        return @intCast(self.map.count() - 1);
     }
-
+    pub fn internInt(self: *Table, signed: bool, bits: u8) !TypeId {
+        return if (bits == 0 or bits > 64) error.InvalidType else self.internKey(.{ .kind = .int, .signed = signed, .bits = bits });
+    }
+    pub fn internNode(self: *Table, elem: TypeId) !TypeId {
+        return self.internKey(.{ .kind = .node, .inner = elem });
+    }
+    pub fn internOpt(self: *Table, elem: TypeId) !TypeId {
+        return self.internKey(.{ .kind = .opt, .inner = elem });
+    }
+    pub fn intern(self: *Table, kind: Kind, raw_fields: []const Field, inner: TypeId) !TypeId {
+        return self.internKey(.{ .kind = kind, .inner = inner, .fields = raw_fields });
+    }
     pub fn fieldIndex(self: *const Table, id: TypeId, name: []const u8) ?u32 {
         for (self.descs.items[id].fields, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return @intCast(i);
         return null;
+    }
+    pub fn formatType(self: *const Table, id: TypeId, w: *std.Io.Writer) anyerror!void {
+        if (id >= self.descs.items.len) return w.writeAll("?");
+        const d = self.descs.items[id];
+        switch (d.kind) {
+            .unit => try w.writeAll("void"),
+            .bool => try w.writeAll("bool"),
+            .symbol => try w.writeAll("symbol"),
+            .text => try w.writeAll("text"),
+            .never => try w.writeAll("never"),
+            .any => try w.writeAll("any"),
+            .handle => try w.writeAll("handle"),
+            .int => try w.print("{c}{d}", .{ @as(u8, if (d.signed) 'i' else 'u'), d.bits }),
+            .float => try w.print("f{d}", .{d.bits}),
+            .opt => {
+                try w.writeByte('?');
+                try self.formatType(d.inner, w);
+            },
+            .node => if (d.fields.len == 0) {
+                try w.writeAll("[vec ");
+                try self.formatType(d.inner, w);
+                try w.writeByte(']');
+            } else {
+                try w.writeAll("[node");
+                for (d.fields) |f| {
+                    try w.writeByte(' ');
+                    if (f.name.len > 0) try w.print(":{s} ", .{f.name});
+                    try self.formatType(f.ty, w);
+                }
+                try w.writeByte(']');
+            },
+            .fn_type => {
+                try w.writeAll("[fn [");
+                for (d.fields, 0..) |f, i| {
+                    if (i > 0) try w.writeByte(' ');
+                    try self.formatType(f.ty, w);
+                }
+                try w.writeAll("] ");
+                try self.formatType(d.inner, w);
+                try w.writeByte(']');
+            },
+        }
     }
 };

@@ -1,6 +1,6 @@
 <img src="assets/elu-wordmark.svg" alt="Elu" height="200" align="left">
 
-Elu is a small, statically typed, embeddable programming language that compiles straight to native machine code in a single pass with no bytecode or interpreter. Built around atoms, bit-packed nodes, and capability-isolated machines, it runs untrusted code safely with strict fuel and memory budgets, zero ambient I/O, and portable state checkpoints.
+Elu is a small, statically typed, embeddable programming language that compiles straight to native machine code in a single pass with no bytecode or interpreter. Built around atoms, bit-packed nodes, and capability-isolated machines, it runs sandboxed code with fuel and memory budgets, explicit capability grants, and portable value/machine checkpoints.
 
 <br clear="all">
 
@@ -34,6 +34,12 @@ Raw-string compilation with attenuated authority and core isolated machines (`` 
 
 - Language reference & safety model: [SPEC.md](SPEC.md)
 - Compiler and runtime internals: [COMPILER.md](COMPILER.md)
+
+## Isolation & Checkpoints
+
+- Each `Machine` has its own mark-compact heap, hard fuel/memory/metadata budgets, soft-quantum cooperative scheduling, and capability grant mask.
+- Interned types and symbols live per `Runtime` (with per-machine metadata quotas); for strict multi-tenant isolation, run untrusted tenants in separate `Runtime` instances.
+- Checkpoints serialize values, closures, pinned imports, suspended execution frames, recursive child machines, and reclaimed handle slots always with `0` grants; host handles, ambient grants, and active I/O yields are non-serializable.
 
 ## Compiler
 

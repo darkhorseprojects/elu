@@ -35,6 +35,9 @@ pub const Emitter = struct {
     fn movRaw(self: *Emitter, rd: u5, rm: u5) !void {
         if (rd != rm) try self.insn(0xaa0003e0 | (@as(u32, rm) << 16) | rd);
     }
+    fn fmov(self: *Emitter, to_fp: bool, fr: u5, gr: u5) !void {
+        try self.insn(if (to_fp) 0x9e670000 | (@as(u32, gr) << 5) | fr else 0x9e660000 | (@as(u32, fr) << 5) | gr);
+    }
     fn immRaw(self: *Emitter, rd: u5, v: u64) !void {
         try self.insn(0xd2800000 | (@as(u32, @as(u16, @truncate(v))) << 5) | rd);
         for (1..4) |k| {
@@ -63,21 +66,17 @@ pub const Emitter = struct {
         try self.insn(0xa8c37bfd);
         try self.insn(0xd65f03c0);
     }
-    fn memSlot(self: *Emitter, store: bool, fp: bool, reg: u8, base_hw: u5, idx: u12) !void {
-        if (!fp) return self.mem64(store, gpr(reg), base_hw, idx);
+    pub fn mem(self: *Emitter, store: bool, fp: bool, reg: u8, base: ?u8, idx: u16) !void {
+        const base_hw: u5 = if (base) |b| gpr(b) else 20;
+        const off: u12 = @intCast(if (base != null) idx + 2 else idx);
+        if (!fp) return self.mem64(store, gpr(reg), base_hw, off);
         if (store) {
-            try self.insn(0x9e660000 | (@as(u32, fpr(reg)) << 5) | 15);
-            try self.mem64(true, 15, base_hw, idx);
+            try self.fmov(false, fpr(reg), 15);
+            try self.mem64(true, 15, base_hw, off);
         } else {
-            try self.mem64(false, 15, base_hw, idx);
-            try self.insn(0x9e670000 | (@as(u32, 15) << 5) | fpr(reg));
+            try self.mem64(false, 15, base_hw, off);
+            try self.fmov(true, fpr(reg), 15);
         }
-    }
-    pub fn slotMem(self: *Emitter, store: bool, fp: bool, reg: u8, slot: u16) !void {
-        return self.memSlot(store, fp, reg, 20, @intCast(slot));
-    }
-    pub fn fieldMem(self: *Emitter, store: bool, fp: bool, reg: u8, base: u8, fi: u16) !void {
-        return self.memSlot(store, fp, reg, gpr(base), @intCast(2 + fi));
     }
     pub fn mov(self: *Emitter, fp: bool, dst: u8, src: u8) !void {
         if (fp) {
@@ -87,7 +86,7 @@ pub const Emitter = struct {
     pub fn movImm(self: *Emitter, fp: bool, dst: u8, val: u64) !void {
         if (!fp) return self.immRaw(gpr(dst), val);
         try self.immRaw(15, val);
-        try self.insn(0x9e670000 | (@as(u32, 15) << 5) | fpr(dst));
+        try self.fmov(true, fpr(dst), 15);
     }
     pub fn alu(self: *Emitter, op: em.Op, dst: u8, a: u8, b: u8) !void {
         try self.insn(alu_tbl[@backingInt(op)] | (@as(u32, gpr(b)) << 16) | (@as(u32, gpr(a)) << 5) | gpr(dst));
@@ -107,7 +106,7 @@ pub const Emitter = struct {
     }
     pub fn cmp(self: *Emitter, a: u8, b: u8, op: em.Op, uns: bool) !em.Cond {
         try self.insn(0xeb00001f | (@as(u32, gpr(b)) << 16) | (@as(u32, gpr(a)) << 5));
-        return if (op == .eq) .eq else if (op == .lt) (if (uns) .ult else .lt) else (if (uns) .ule else .le);
+        return op.toCond(uns);
     }
     pub fn cmpImm(self: *Emitter, a: u8, imm: i32, op: em.Op, uns: bool) !em.Cond {
         try self.immRaw(16, @bitCast(@as(i64, imm)));
@@ -137,24 +136,28 @@ pub const Emitter = struct {
         try self.insn(0xeb00001f | (@as(u32, 31) << 16) | (@as(u32, gpr(r)) << 5));
         return self.jcc(.eq);
     }
-    pub fn patch(self: *Emitter, off: usize, target: usize) void {
-        const d: i32 = @intCast(@divExact(@as(isize, @intCast(target)) - @as(isize, @intCast(off)), 4));
+    pub fn patch(self: *Emitter, off: usize, target: usize) !void {
+        const d = @divExact(@as(isize, @intCast(target)) - @as(isize, @intCast(off)), 4);
         const cur = std.mem.readInt(u32, self.buf.items[off..][0..4], .little);
-        std.mem.writeInt(u32, self.buf.items[off..][0..4], if ((cur & 0xfc000000) == 0x14000000) (cur & 0xfc000000) | (@as(u32, @bitCast(d)) & 0x03ffffff) else (cur & 0xff00001f) | ((@as(u32, @bitCast(d)) & 0x7ffff) << 5), .little);
+        const is_b = (cur & 0xfc000000) == 0x14000000;
+        const lim: isize = if (is_b) 0x2000000 else 0x40000;
+        if (d < -lim or d >= lim) return error.InvalidForm;
+        const di: u32 = @bitCast(@as(i32, @intCast(d)));
+        std.mem.writeInt(u32, self.buf.items[off..][0..4], if (is_b) (cur & 0xfc000000) | (di & 0x03ffffff) else (cur & 0xff00001f) | ((di & 0x7ffff) << 5), .little);
     }
     pub fn subCredit(self: *Emitter, n: u32) !usize {
-        try self.insn(0xf1000000 | (@as(u32, @as(u12, @intCast(n))) << 10) | (@as(u32, 21) << 5) | 21);
+        if (n <= 4095) try self.insn(0xf1000000 | (@as(u32, @as(u12, @intCast(n))) << 10) | (@as(u32, 21) << 5) | 21) else {
+            try self.immRaw(15, n);
+            try self.insn(0xeb000000 | (@as(u32, 15) << 16) | (@as(u32, 21) << 5) | 21);
+        }
         return self.jcc(.lt);
-    }
-    pub fn addCredit(self: *Emitter, n: u32) !void {
-        try self.insn(0x91000000 | (@as(u32, @as(u12, @intCast(n))) << 10) | (@as(u32, 21) << 5) | 21);
     }
     pub fn storeResumeOff(self: *Emitter, off: u32) !void {
         try self.immRaw(15, off);
         try self.mem64(true, 15, 19, 3);
     }
     pub fn retOk(self: *Emitter, src: u8, fp: bool) !void {
-        if (fp) try self.insn(0x9e660000 | (@as(u32, fpr(src)) << 5) | 15) else try self.movRaw(15, gpr(src));
+        if (fp) try self.fmov(false, fpr(src), 15) else try self.movRaw(15, gpr(src));
         try self.mem64(true, 21, 19, 0);
         try self.mem64(true, 15, 19, 1);
         try self.immRaw(0, 0);
@@ -169,9 +172,7 @@ pub const Emitter = struct {
     pub fn callRt(self: *Emitter, fn_ptr: usize, a: u64, b: u64, c: u64) !usize {
         try self.mem64(true, 21, 19, 0);
         try self.movRaw(0, 19);
-        try self.immRaw(1, a);
-        try self.immRaw(2, b);
-        try self.immRaw(3, c);
+        for ([_]u64{ a, b, c }, 1..) |v, i| try self.immRaw(@intCast(i), v);
         try self.immRaw(15, fn_ptr);
         try self.insn(0xd63f01e0);
         try self.mem64(false, 21, 19, 0);

@@ -20,16 +20,40 @@
   i64]]
 
 [let format-int [lambda [n i64]
-  [cond [[= n 0] "0"] [else [let buf [vec 24 0 u8]] [let neg [< n 0]] [let v0 [cast [if neg [- 0 n] n] u64]] [let loop [lambda [v u64 pos u64]
-       [cond [[< 0 v] [set buf pos [cast [+ 48 [% v 10]] u8]] [loop [/ v 10] [- pos 1]]] [else [cond [neg [set buf pos 45] [copy [vec [- 24 pos] 0 u8] 0 buf pos [- 24 pos]]] [else [copy [vec [- 23 pos] 0 u8] 0 buf [+ pos 1] [- 23 pos]]]]]]
-       [vec u8]]] [cast [loop v0 23] text]]]
+  [cond [[= n 0] "0"] [else
+    [let buf [vec 24 0 u8]]
+    [let neg [< n 0]]
+    [let v0 [if neg [- 0 [bits n u64]] [bits n u64]]]
+    [let loop [lambda [v u64 pos u64]
+      [cond [[< 0 v] [set buf pos [cast [+ 48 [% v 10]] u8]] [loop [/ v 10] [- pos 1]]]
+        [else [cond [neg [set buf pos 45] [copy [vec [- 24 pos] 0 u8] 0 buf pos [- 24 pos]]]
+          [else [copy [vec [- 23 pos] 0 u8] 0 buf [+ pos 1] [- 23 pos]]]]]]
+      [vec u8]]]
+    [cast [loop v0 23] text]]]
   text]]
 
 [let parse-int [lambda [s text]
-  [cond [[= [len s] 0] 0] [else [let neg [= [get s 0] 45]] [let loop [lambda [i u64 acc i64]
-       [cond [[< i [len s]] [let b [get s i]] [if [<= 48 b] [if [<= b 57] [loop [+ i 1] [+ [* acc 10] [cast [- b 48] i64]]] acc] acc]] [else [if neg [- 0 acc] acc]]]
-       i64]] [loop [if neg 1 0] 0]]]
-  i64]]
+  [let n [len s]]
+  [cond [[= n 0] nil] [else
+    [let neg [= [get s 0] 45]]
+    [let start [cast [if neg 1 0] u64]]
+    [cond [[= start n] nil] [else
+      [let lim [if neg [+ [cast 9223372036854775807 u64] 1] [cast 9223372036854775807 u64]]]
+      [let lim10 [/ lim 10]]
+      [let limr [% lim 10]]
+      [let loop [lambda [i u64 acc u64]
+        [cond [[< i n]
+          [let b [get s i]]
+          [cond [[<= 48 b]
+            [cond [[<= b 57]
+              [let d [cast [- b 48] u64]]
+              [cond [[< lim10 acc] nil] [[= acc lim10] [if [< limr d] nil [loop [+ i 1] [+ [* acc 10] d]]]] [else [loop [+ i 1] [+ [* acc 10] d]]]]]
+              [else nil]]]
+            [else nil]]]
+          [else [bits [if neg [- 0 acc] acc] i64]]]
+        ?i64]]
+      [loop start 0]]]]]
+  ?i64]]
 
 [node
   :starts-with starts-with
@@ -39,5 +63,11 @@
   :parse-int parse-int
   :tests [node
     [node :name "format-parse-int" :fn [lambda []
-      [if [= [format-int -12345] "-12345"] [if [= [parse-int "-12345"] -12345] [if [= [find "hello world" "world"] 6] [starts-with "hello" "he"] false] false] false]
+      [let min-s [format-int [- -9223372036854775807 1]]]
+      [let ok-min [= min-s "-9223372036854775808"]]
+      [let ok-p1 [if [let v [parse-int "-12345"]] [= v -12345] false]]
+      [let ok-p2 [if [let v [parse-int "-9223372036854775808"]] [= v [- -9223372036854775807 1]] false]]
+      [let ok-bad1 [if [let _ [parse-int "12a"]] false true]]
+      [let ok-bad2 [if [let _ [parse-int "9223372036854775808"]] false true]]
+      [if ok-min [if ok-p1 [if ok-p2 [if ok-bad1 [if ok-bad2 [if [= [find "hello world" "world"] 6] [starts-with "hello" "he"] false] false] false] false] false] false]
       bool]]]]

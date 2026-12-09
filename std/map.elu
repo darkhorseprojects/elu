@@ -2,7 +2,8 @@
 [type Map [node :occ [vec u8] :keys [vec i64] :vals [vec i64] :count u64 :tomb u64]]
 
 [let hash [lambda [k i64 cap u64]
-  [% [bxor [cast k u64] [shr [cast k u64] 33]] cap]
+  [let u [bits k u64]]
+  [% [bxor u [shr u 33]] cap]
   u64]]
 
 [let new [lambda [cap u64]
@@ -15,11 +16,23 @@
   [let keys [get m :keys]]
   [let vals [get m :vals]]
   [let cap  [len occ]]
-  [let probe [lambda [i u64]
-    [let st [get occ i]]
-    [cond [[= st 1] [cond [[= [get keys i] k] [set vals i v] m] [else [probe [% [+ i 1] cap]]]]] [else [set occ i 1] [set keys i k] [set vals i v] [node :occ occ :keys keys :vals vals :count [+ [get m :count] 1] :tomb [get m :tomb]]]]
+  [let place [lambda [dst u64 used-tomb bool]
+    [set occ dst 1]
+    [set keys dst k]
+    [set vals dst v]
+    [node :occ occ :keys keys :vals vals :count [+ [get m :count] 1] :tomb [if used-tomb [- [get m :tomb] 1] [get m :tomb]]]
     Map]]
-  [probe [hash k cap]]
+  [let probe [lambda [i u64 steps u64 first-tomb u64]
+    [cond
+      [[<= cap steps] [if [< first-tomb cap] [place first-tomb true] m]]
+      [else
+        [let st [get occ i]]
+        [cond
+          [[= st 0] [if [< first-tomb cap] [place first-tomb true] [place i false]]]
+          [[= st 1] [cond [[= [get keys i] k] [set vals i v] m] [else [probe [% [+ i 1] cap] [+ steps 1] first-tomb]]]]
+          [else [probe [% [+ i 1] cap] [+ steps 1] [if [< first-tomb cap] first-tomb i]]]]]]
+    Map]]
+  [probe [hash k cap] 0 cap]
   Map]]
 
 [let rehash [lambda [m Map new-cap u64]
@@ -68,10 +81,18 @@
   :set put
   :remove remove
   :tests [node
-    [node :name "map-rehash-and-lookup" :fn [lambda []
+    [node :name "map-rehash-tombstone-neg" :fn [lambda []
       [let fill [lambda [i i64 cur Map]
         [if [< i 20] [fill [+ i 1] [put cur i [* i 10]]] cur]
         Map]]
-      [let m [fill 0 [new 8]]]
-      [if [= [get-or m 15 -1] 150] [= [get-or [remove m 15] 15 -1] -1] false]
+      [let m0 [put [put [put [new 8] 0 100] 8 200] -5 999]]
+      [let m1 [put [remove m0 0] 8 250]]
+      [let m2 [fill 0 [new 8]]]
+      [if [= [get-or m1 8 -1] 250]
+        [if [= [get-or [remove m1 8] 8 -1] -1]
+          [if [= [get-or m1 -5 -1] 999]
+            [if [= [get-or m2 15 -1] 150] [= [get-or [remove m2 15] 15 -1] -1] false]
+            false]
+          false]
+        false]
       bool]]]]

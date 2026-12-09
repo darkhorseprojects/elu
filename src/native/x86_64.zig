@@ -40,21 +40,32 @@ pub const Emitter = struct {
     fn modrm(m: u2, r: u4, rm: u4) u8 {
         return (@as(u8, m) << 6) | (@as(u8, r & 7) << 3) | (rm & 7);
     }
+    fn pushPop(self: *Emitter, op: u8, regs: []const u4) !void {
+        for (regs) |r| try self.emit(if (r >= 8) &.{ 0x41, op | @as(u8, r & 7) } else &.{op | @as(u8, r & 7)});
+    }
     fn movRaw(self: *Emitter, d: u4, s: u4) !void {
         if (d != s) try self.emit(&.{ rex(true, s, d), 0x89, modrm(3, s, d) });
     }
     fn immRaw(self: *Emitter, d: u4, v: u64) !void {
-        if (v == 0) return if (d >= 8) self.emit(&.{ 0x45, 0x31, modrm(3, d, d) }) else self.emit(&.{ 0x31, modrm(3, d, d) });
+        if (v == 0) return self.emit(if (d >= 8) &.{ 0x45, 0x31, modrm(3, d, d) } else &.{ 0x31, modrm(3, d, d) });
         var b: [10]u8 = .{ rex(true, 0, d), 0xb8 | @as(u8, d & 7), 0, 0, 0, 0, 0, 0, 0, 0 };
         std.mem.writeInt(u64, b[2..10], v, .little);
         try self.emit(&b);
     }
-    fn memOp(self: *Emitter, w: bool, op: u8, r: u4, base: u4, disp: i32) !void {
-        var b: [10]u8 = undefined;
+    fn memOp(self: *Emitter, pfx: u8, w: bool, op: u8, r: u4, base: u4, disp: i32) !void {
+        var b: [12]u8 = undefined;
         var n: usize = 0;
+        if (pfx != 0) {
+            b[n] = pfx;
+            n += 1;
+        }
         const rx = rex(w, r, base);
         if (rx != 0x40) {
             b[n] = rx;
+            n += 1;
+        }
+        if (pfx != 0) {
+            b[n] = 0x0f;
             n += 1;
         }
         b[n] = op;
@@ -86,41 +97,44 @@ pub const Emitter = struct {
     }
     fn xmmOp(self: *Emitter, pfx: u8, op: u8, a: u4, b: u4) !void {
         const rx = rex(false, a, b);
-        if (rx != 0x40) try self.emit(&.{ pfx, rx, 0x0f, op, modrm(3, a, b) }) else try self.emit(&.{ pfx, 0x0f, op, modrm(3, a, b) });
+        try self.emit(if (rx != 0x40) &.{ pfx, rx, 0x0f, op, modrm(3, a, b) } else &.{ pfx, 0x0f, op, modrm(3, a, b) });
     }
     fn movXG(self: *Emitter, to_x: bool, x: u4, r: u4) !void {
         try self.emit(&.{ 0x66, rex(true, x, r), 0x0f, if (to_x) 0x6e else 0x7e, modrm(3, x, r) });
     }
 
     pub fn prologue(self: *Emitter) !void {
-        for ([_]u4{ 3, 12, 13, 14, 15 }) |r| try (if (r >= 8) self.emit(&.{ 0x41, 0x50 | @as(u8, r & 7) }) else self.emit(&.{0x50 | @as(u8, r & 7)}));
+        try self.pushPop(0x50, &.{ 3, 12, 13, 14, 15 });
+        if (is_win) {
+            try self.aluImmRaw(5, 4, 160);
+            for (0..10) |i| try self.memOp(0xf3, false, 0x7f, @intCast(6 + i), 4, @intCast(i * 16));
+        }
         try self.movRaw(13, if (is_win) 1 else 7);
         try self.movRaw(14, if (is_win) 2 else 6);
-        try self.memOp(true, 0x8b, 12, 13, 0);
-        try self.memOp(true, 0x8b, 0, 13, 16);
+        try self.memOp(0, true, 0x8b, 12, 13, 0);
+        try self.memOp(0, true, 0x8b, 0, 13, 16);
         try self.aluRaw(0x85, 0, 0);
         try self.emit(&.{ 0x74, 0x02, 0xff, 0xe0 });
     }
     pub fn epilogue(self: *Emitter) !void {
-        for ([_]u4{ 15, 14, 13, 12, 3 }) |r| try (if (r >= 8) self.emit(&.{ 0x41, 0x58 | @as(u8, r & 7) }) else self.emit(&.{0x58 | @as(u8, r & 7)}));
+        if (is_win) {
+            for (0..10) |i| try self.memOp(0xf3, false, 0x6f, @intCast(6 + i), 4, @intCast(i * 16));
+            try self.aluImmRaw(0, 4, 160);
+        }
+        try self.pushPop(0x58, &.{ 15, 14, 13, 12, 3 });
         try self.emit(&.{0xc3});
     }
-    fn memSlot(self: *Emitter, store: bool, fp: bool, reg: u8, base_hw: u4, idx: u16) !void {
-        const disp: i32 = @intCast(idx * 8);
-        if (!fp) return self.memOp(true, if (store) 0x89 else 0x8b, gpr(reg), base_hw, disp);
+    pub fn mem(self: *Emitter, store: bool, fp: bool, reg: u8, base: ?u8, idx: u16) !void {
+        const base_hw: u4 = if (base) |b| gpr(b) else 14;
+        const disp: i32 = @intCast((if (base != null) idx + 2 else idx) * 8);
+        if (!fp) return self.memOp(0, true, if (store) 0x89 else 0x8b, gpr(reg), base_hw, disp);
         if (store) {
             try self.movXG(false, xmm(reg), 0);
-            try self.memOp(true, 0x89, 0, base_hw, disp);
+            try self.memOp(0, true, 0x89, 0, base_hw, disp);
         } else {
-            try self.memOp(true, 0x8b, 0, base_hw, disp);
+            try self.memOp(0, true, 0x8b, 0, base_hw, disp);
             try self.movXG(true, xmm(reg), 0);
         }
-    }
-    pub fn slotMem(self: *Emitter, store: bool, fp: bool, reg: u8, slot: u16) !void {
-        return self.memSlot(store, fp, reg, 14, slot);
-    }
-    pub fn fieldMem(self: *Emitter, store: bool, fp: bool, reg: u8, base: u8, fi: u16) !void {
-        return self.memSlot(store, fp, reg, gpr(base), 2 + fi);
     }
     pub fn mov(self: *Emitter, fp: bool, dst: u8, src: u8) !void {
         if (fp) {
@@ -163,36 +177,30 @@ pub const Emitter = struct {
     }
     pub fn cmp(self: *Emitter, a: u8, b: u8, op: em.Op, uns: bool) !em.Cond {
         try self.aluRaw(0x39, gpr(a), gpr(b));
-        return if (op == .eq) .eq else if (op == .lt) (if (uns) .ult else .lt) else (if (uns) .ule else .le);
+        return op.toCond(uns);
     }
     pub fn cmpImm(self: *Emitter, a: u8, imm: i32, op: em.Op, uns: bool) !em.Cond {
         try self.aluImmRaw(7, gpr(a), imm);
-        return if (op == .eq) .eq else if (op == .lt) (if (uns) .ult else .lt) else (if (uns) .ule else .le);
+        return op.toCond(uns);
     }
     pub fn fpCmp(self: *Emitter, a: u8, b: u8, op: em.Op) !em.Cond {
-        try self.xmmOp(0x66, 0x2e, xmm(a), xmm(b));
-        return ([_]em.Cond{ .eq, .ult, .ule })[@backingInt(op) - @backingInt(em.Op.eq)];
+        if (op == .eq) {
+            try self.xmmOp(0x66, 0x2e, xmm(a), xmm(b));
+            try self.emit(&.{ 0x0f, 0x9b, 0xc0, 0x41, 0x0f, 0x94, 0xc3, 0x44, 0x84, 0xd8 });
+            return .ne;
+        }
+        try self.xmmOp(0x66, 0x2e, xmm(b), xmm(a));
+        return if (op == .lt) .ugt else .uge;
     }
     pub fn cset(self: *Emitter, dst: u8, cc: em.Cond) !void {
         const dr = gpr(dst);
-        var b: [8]u8 = undefined;
-        var n: usize = 0;
-        if (dr >= 4) {
-            b[n] = rex(false, 0, dr);
-            n += 1;
-        }
-        b[n..][0..3].* = .{ 0x0f, cc_tbl[@backingInt(cc)] + 0x10, modrm(3, 0, dr) };
-        n += 3;
-        const rx = rex(false, dr, dr);
-        if (rx != 0x40) {
-            b[n] = rx;
-            n += 1;
-        }
-        b[n..][0..3].* = .{ 0x0f, 0xb6, modrm(3, dr, dr) };
-        try self.emit(b[0 .. n + 3]);
+        if (dr >= 4) try self.emit(&.{rex(false, 0, dr)});
+        try self.emit(&.{ 0x0f, cc_tbl[@backingInt(cc)] + 0x10, modrm(3, 0, dr) });
+        if (dr >= 4) try self.emit(&.{rex(false, dr, dr)});
+        try self.emit(&.{ 0x0f, 0xb6, modrm(3, dr, dr) });
     }
     pub fn len32(self: *Emitter, dst: u8, src: u8) !void {
-        try self.memOp(false, 0x8b, gpr(dst), gpr(src), 4);
+        try self.memOp(0, false, 0x8b, gpr(dst), gpr(src), 4);
     }
     pub fn jmp(self: *Emitter) !usize {
         const p = self.pos() + 1;
@@ -208,45 +216,42 @@ pub const Emitter = struct {
         try self.aluImmRaw(7, gpr(r), 0);
         return self.jcc(.eq);
     }
-    pub fn patch(self: *Emitter, off: usize, target: usize) void {
-        std.mem.writeInt(i32, self.buf.items[off..][0..4], @intCast(@as(isize, @intCast(target)) - @as(isize, @intCast(off + 4))), .little);
+    pub fn patch(self: *Emitter, off: usize, target: usize) !void {
+        const d = @as(isize, @intCast(target)) - @as(isize, @intCast(off + 4));
+        if (d < std.math.minInt(i32) or d > std.math.maxInt(i32)) return error.InvalidForm;
+        std.mem.writeInt(i32, self.buf.items[off..][0..4], @intCast(d), .little);
     }
     pub fn subCredit(self: *Emitter, n: u32) !usize {
         try self.aluImmRaw(5, 12, @intCast(n));
         return self.jcc(.lt);
     }
-    pub fn addCredit(self: *Emitter, n: u32) !void {
-        try self.aluImmRaw(0, 12, @intCast(n));
-    }
     pub fn storeResumeOff(self: *Emitter, off: u32) !void {
         try self.immRaw(11, off);
-        try self.memOp(true, 0x89, 11, 13, 24);
+        try self.memOp(0, true, 0x89, 11, 13, 24);
     }
     pub fn retOk(self: *Emitter, src: u8, fp: bool) !void {
         if (fp) try self.movXG(false, xmm(src), 0) else try self.movRaw(0, gpr(src));
-        try self.memOp(true, 0x89, 12, 13, 0);
-        try self.memOp(true, 0x89, 0, 13, 8);
+        try self.memOp(0, true, 0x89, 12, 13, 0);
+        try self.memOp(0, true, 0x89, 0, 13, 8);
         try self.immRaw(0, 0);
         try self.epilogue();
     }
     pub fn retYield(self: *Emitter, off: u32) !void {
-        try self.memOp(true, 0x89, 12, 13, 0);
+        try self.memOp(0, true, 0x89, 12, 13, 0);
         try self.storeResumeOff(off);
         try self.immRaw(0, 1);
         try self.epilogue();
     }
     pub fn callRt(self: *Emitter, fn_ptr: usize, a: u64, b: u64, c: u64) !usize {
-        try self.memOp(true, 0x89, 12, 13, 0);
+        try self.memOp(0, true, 0x89, 12, 13, 0);
         const args = if (is_win) [_]u4{ 1, 2, 8, 9 } else [_]u4{ 7, 6, 2, 1 };
         try self.movRaw(args[0], 13);
-        try self.immRaw(args[1], a);
-        try self.immRaw(args[2], b);
-        try self.immRaw(args[3], c);
+        for ([_]u64{ a, b, c }, 1..) |v, i| try self.immRaw(args[i], v);
         try self.immRaw(0, fn_ptr);
         if (is_win) try self.aluImmRaw(5, 4, 32);
         try self.emit(&.{ 0xff, modrm(3, 2, 0) });
         if (is_win) try self.aluImmRaw(0, 4, 32);
-        try self.memOp(true, 0x8b, 12, 13, 0);
+        try self.memOp(0, true, 0x8b, 12, 13, 0);
         try self.aluImmRaw(7, 0, 0);
         return self.jcc(.ne);
     }
