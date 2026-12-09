@@ -4,7 +4,7 @@ const elu = h.elu;
 const ty = h.ty;
 const testing = h.testing;
 
-test "stdlib: all 15 embedded modules pass in-file tests" {
+test "stdlib: all 16 embedded modules pass in-file tests" {
     var rt = try elu.Runtime.init(testing.allocator);
     defer rt.deinit();
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
@@ -16,7 +16,7 @@ test "stdlib: all 15 embedded modules pass in-file tests" {
     for (h.host.std_modules) |mod| {
         total += try h.host.runInFileTests(&rt, mod.src);
     }
-    try testing.expect(total >= 11);
+    try testing.expect(total >= 16);
 }
 
 test "repl: persistent session preserves live mutations and stays GC-safe (#11, #12)" {
@@ -193,4 +193,35 @@ test "diagnostics: runtime failure formats Elu call stack trace" {
     try testing.expect(std.mem.indexOf(u8, trace, "at <main>:1 in inner") != null);
     try testing.expect(std.mem.indexOf(u8, trace, "at <main>:2 in outer") != null);
     try testing.expect(std.mem.indexOf(u8, trace, "at <main>:1 in <entry>") != null);
+}
+
+test "stdlib: base64 and json work inside 0-grant spawn and survive ELUG view/restore" {
+    var rt = try elu.Runtime.init(testing.allocator);
+    defer rt.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var hc: h.host.HostCtx = .{ .io = threaded.io(), .gpa = testing.allocator };
+    try h.host.registerAll(&rt, &hc);
+
+    const src =
+        \\[let child `[let bytes [import :std :bytes]]
+        \\[let json [import :std :json]]
+        \\[let b64 [cast [[get bytes :base64/encode] [cast "elu-ok" [vec u8]]] text]]
+        \\[let payload [if [let v [[get json :parse] "{\"k\":\"ZWx1LW9r\",\"n\":42}"]] v [fail :parse]]]
+        \\[let k [if [let kv [[get json :get] payload "k"]] [if [let ks [[get json :as-str] kv]] ks [fail :str]] [fail :get]]]
+        \\[let dec [if [let d [[get bytes :base64/decode] [cast k [vec u8]]]] [cast d text] [fail :dec]]]
+        \\[let snap [view payload]]
+        \\[let rest [restore snap [node :kind symbol :bool bool :num f64 :str text :arr [vec any] :obj [vec [node :key text :val any]]]]]
+        \\[let n [if [let nv [[get json :get] rest "n"]] [if [let x [[get json :as-num] nv]] x [fail :num]] [fail :get2]]]
+        \\[if [= b64 k] [if [= dec "elu-ok"] [= n 42.0] false] false]`]
+        \\[let h [spawn child nil 2000000 4194304]]
+        \\[let r [step h 2000000]]
+        \\[case [get r :status] [:done [cast [get r :val] bool]] [else false]]
+    ;
+    const f = try rt.compile(src, null, &.{});
+    defer f.unit.release();
+    const m = try rt.create(f, &.{}, .{ .fuel = 5_000_000, .bytes = 8 * 1024 * 1024 });
+    defer m.close();
+    const st = try m.advance(5_000_000, null);
+    try testing.expect(st == .done and st.done.bits == 1);
 }

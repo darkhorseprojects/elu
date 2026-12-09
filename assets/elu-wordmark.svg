@@ -1,5 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 526.38 260" role="img" aria-label="Elu">
   <defs>
+    <style>
+      .wordmark { fill: #000; }
+      @media (prefers-color-scheme: dark) { .wordmark { fill: #fff; } }
+    </style>
     <linearGradient id="c" gradientUnits="userSpaceOnUse" x1="99" y1="12" x2="80" y2="214">
       <stop stop-color="#91dc7b"/>
       <stop offset=".5" stop-color="#69ca4e"/>
@@ -33,7 +37,7 @@
       <path fill="url(#c)" d="M107 12C80 45 58 103 51 156C56 179 65 200 80 214C95 200 104 179 109 156C105 129 92 96 89 74C86 52 94 31 107 12Z"/>
     </g>
   </g>
-  <g transform="translate(-9 0)" fill="#000" aria-label="ELU">
+  <g transform="translate(-9 0)" class="wordmark" aria-label="ELU">
     <path d="M176 197.873H274.135V170.512H209.535V139.733H269.1V112.942H209.535V83.683H274.23V56.322H176Z"/>
     <path d="M291.805 197.873H384.525V170.512H325.34V56.322H291.805Z"/>
     <path d="M458.625 199.678C494.25 199.678 518.38 179.252 518.38 147.618V56.322H484.845V144.863C484.845 159.778 474.3 170.417 458.625 170.417C443.14 170.417 432.5 159.778 432.5 144.863V56.322H398.965V147.618C398.965 179.252 422.81 199.678 458.625 199.678Z"/>

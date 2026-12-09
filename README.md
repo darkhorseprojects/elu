@@ -55,6 +55,10 @@ flowchart LR
     ops --> jit
 ```
 
+## C Embedding API
+
+`zig build` installs the static library `zig-out/lib/libelu_core.a` alongside its C99 header `zig-out/include/elu.h` (source: `include/elu.h`, `src/c_api.zig`). Embedders can create runtimes (`elu_runtime_new`), register custom host callbacks (`elu_register_host`), compile and step sandboxed machines (`elu_compile`, `elu_machine_new`, `elu_advance`), inspect stack traces (`elu_stack_trace`), and serialize/restore `ELUG` v8 checkpoints (`elu_view`, `elu_restore`, `elu_view_machine`, `elu_restore_machine`). See `tests/c_api_test.c` for a complete example.
+
 ## Building and Running
 
 Requires Zig 0.17.1:
@@ -63,11 +67,12 @@ Requires Zig 0.17.1:
 zig build -Doptimize=ReleaseSmall
 ```
 
-Run expressions, files, or in-file tests:
+Run expressions, files, the REPL, or in-file tests:
 
 ```sh
 ./zig-out/bin/elu "[+ 40 2]"
 ./zig-out/bin/elu path/to/file.elu
+./zig-out/bin/elu repl
 ./zig-out/bin/elu test
 ./zig-out/bin/elu test path/to/file.elu
 ```
@@ -82,6 +87,7 @@ zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSmall
 
 ```sh
 zig build test
+zig build fuzz
 zig build bench -Doptimize=ReleaseFast
 ```
 

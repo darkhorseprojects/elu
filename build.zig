@@ -1,9 +1,8 @@
 const std = @import("std");
 
 const std_names = [_][]const u8{
-    "iter", "list", "map",  "bytes", "text", "math", "crypto",
-    "fs",   "net",  "http", "sys",   "task", "pkg",  "cli",
-    "dev",
+    "iter", "list", "map",  "bytes", "text", "json", "math", "crypto",
+    "fs",   "net",  "http", "sys",   "task", "pkg",  "cli",  "dev",
 };
 
 fn addStdImports(b: *std.Build, mod: *std.Build.Module) void {

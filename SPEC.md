@@ -2,8 +2,8 @@
 
 ## 1. Syntax
 - Pure `[...]` prefix forms. Comments: `#` to EOL. Whitespace: space, tab, CR, LF.
-- A file, `lambda` body, or `if` branch is a sequence of 1+ forms in a local scope; the last form is its return value.
-- All types go **last** across every form (`[x T]`, `[type Name T]`, `[vec len init T]`, `[cast x T]`, `[bits x T]`, `[compile code env T]`, `[restore bytes T]`, `[lambda [p T] ... RetT]`).
+- A file, `lambda` body, or `cond`/`case` branch is a sequence of 1+ forms in a local scope; the last form is its return value.
+- All types go **last** across every form (`[x T]`, `[type Name T]`, `[vec len init T]`, `[cast x T]`, `[bits x T]`, `[restore bytes T]`, `[lambda [p T] ... RetT]`).
 - Literals: `nil` (`void`), `true`/`false` (`bool`), `-?[0-9]+` / `0x...` (int, default `i64`), `-?[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?` (float, default `f64`), `"..."` (`text`, `\n \r \t \\ \"`), `` `...` `` / `` ``...`` `` (nestable verbatim raw `text`, trimmed, zero escaping), `:name` (`symbol`).
 
 ## 2. Types
@@ -14,7 +14,7 @@
   - Positional: `[node T0 T1 ...]` (`N * 8` B slot array; 1-field `[node T0]` is valid)
   - Named: `[node :k0 T0 :k1 T1 ...]` (`N * 8` B slot array)
 
-## 3. Core Forms & Primitives (19)
+## 3. Core Forms & Primitives (21 + 13 Operators)
 - Value binding: `[let name expr]` (flat in the enclosing scope; `[let f [lambda ...]]` binds `f` inside its own lambda body for zero-alloc tail recursion; compile-time immediates are never closure-captured)
 - Type alias: `[type Name TypeExpr]`
 - Lambda: `[lambda [p0 T0 ...] body... RetT]`
@@ -33,13 +33,13 @@
   - Scalar: `+`, `-`, `*`, `/` (traps div0/overflow), `%`, `band`, `bor`, `bxor`, `shl`, `shr` (signed = arith, unsigned = logical; traps if `>= bits`), `=`, `<`, `<=` -> `bool`
   - SIMD (3-arg on `[vec f64|f32|i64|i32|u64|u32]`): `[+ dst a b]`, `[- dst a b]`, `[* dst a b]`, `[/ dst a b]` -> `dst`
 - Conversions:
-  - `[cast x T]` (checked numeric, `any` box/unbox, `symbol <-> text`, `text <-> [vec u8]` UTF-8 validated, `[cast fn text]` recovers exact `.elu` source)
+  - `[cast x T]` (checked numeric, `any` box/unbox, `symbol <-> text`, `text <-> [vec u8]` UTF-8 validated, `[cast fn text]` / `[cast handle text]` recovers exact `.elu` source)
   - `[bits x T]` (equal-width non-ref scalar bitcast only)
 - Modules, Machines & Reflection:
-  - `[import :std :name]` / `[import :file "path.elu"]` / `[import :host :name]` (host requires grant; denied in nested `compile`)
+  - `[import :std :name]` / `[import :file "path.elu"]` / `[import :host :name]` (host requires grant; denied in `[spawn]`)
   - `[spawn code env fuel bytes]` -> `handle` (compiles `code` `text` with `env` = `nil` or named `[node :k v ...]` and `0` ambient grants into an isolated child machine)
   - `[step child_handle quantum]` -> `[node :status symbol :val any]` (`:ready`, `:done`, `:failed`, `:pending`)
-  - `[view val]` -> `[vec u8]` (portable `ELUG` v3 value graph, or live `ELUM` v1 snapshot when `val` is a paused child `handle`)
+  - `[view val]` -> `[vec u8]` (unified `ELUG` v8 portable value graph, or live paused child machine snapshot when `val` is a `handle`)
   - `[restore bytes T]` -> `T` (or `any` if `T` omitted; restores a value graph, or resumes a paused child machine when `T` is `handle`)
   - `[fail :reason]` -> `never` (aborts machine with `:reason`)
 
@@ -48,15 +48,16 @@ Two-layer architecture: only leaf capability modules (`fs`, `net`, `sys`, `crypt
 - `iter`: `:range :fold :map :filter :find :zip :enumerate`
 - `list`: `:new :reserve :push :pop :to-vec :slice :reverse :binary-search`
 - `map`: `:new :get :set :remove` (auto-rehashing)
-- `bytes`: `:slice :concat :read-u32le :hex/encode :hex/decode`
-- `text`: `:starts-with :ends-with :find :format-int :parse-int`
+- `bytes`: `:slice :concat :read-u32le :hex/encode :hex/decode :base64/encode :base64/decode :base64url/encode :base64url/decode`
+- `text`: `:starts-with :ends-with :find :format-int :parse-int :format-float :parse-float`
+- `json`: `:parse :stringify :null :bool :num :str :arr :obj :kind :as-bool :as-num :as-str :as-arr :as-obj :at :get` (strict RFC 8259, composed over `std/text`)
 - `math`: `:bnot :abs :min :max :clamp :floor :ceil :round :lerp :sqrt :hypot :exp :sin :cos :sum :product :mean :variance :dot :scale :random/new :random/next`
 - `crypto`: `:sha256 :random-bytes :fnv1a :siphash :constant-time-eq`
 - `fs`: `:read :write :exists :mkdir :remove :rename :stat-size`
-- `net`: `:connect :listen :accept :read :write :close`
-- `http`: `:get` (`[get host port path]`, composed over `std/net` + `std/bytes`)
+- `net`: `:connect :listen :accept :read :write :read-bytes :write-bytes :close`
+- `http`: `:parse :get` (`[get host port path]`, composed over `std/net` + `std/bytes`)
 - `sys`: `:print :println :read-line :args :env :now-ns :monotonic-ns :sleep-ns :proc/run`
-- `task`: `:run` (cooperative scheduler over core `spawn`/`step`)
+- `task`: `:run :run-all` (cooperative scheduler over core `spawn`/`step`)
 - `pkg`: `:load-manifest :pack` (composed over `std/fs` + `std/crypto`)
 - `cli`: `:args :read-line :has-flag :flag-value :repl` (composed over `std/sys`)
 - `dev`: `:assert :test :run` (composed over `std/sys`; attach `:tests [node [node :name "..." :fn [lambda [] ... bool]]]` to any file for `elu test`)

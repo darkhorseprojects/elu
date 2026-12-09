@@ -8,7 +8,7 @@ pub const panic = if (builtin.mode == .small) std.debug.no_panic else std.debug.
 pub const StdModule = struct { name: []const u8, src: []const u8 };
 
 pub const std_modules = blk: {
-    const names = [_][]const u8{ "iter", "list", "map", "bytes", "text", "math", "crypto", "fs", "net", "http", "sys", "task", "pkg", "cli", "dev" };
+    const names = [_][]const u8{ "iter", "list", "map", "bytes", "text", "json", "math", "crypto", "fs", "net", "http", "sys", "task", "pkg", "cli", "dev" };
     var out: [names.len]StdModule = undefined;
     for (names, 0..) |n, i| out[i] = .{ .name = n, .src = @embedFile("std_" ++ n) };
     break :blk out;
