@@ -197,3 +197,33 @@ test "oracle 3: capability authority, spawn isolation, handles, scalar & UTF-8 i
     defer m_utf.close();
     try testing.expectError(error.InvalidUtf8, m_utf.allocBytes(elu.ty.TEXT, &.{ 0xff, 0xfe }));
 }
+
+test "oracle 4: 1-arg pkg import and compile-time type exports" {
+    var rt = try elu.Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const Ctx = struct {
+        seen_pkg: bool = false,
+        fn resolve(raw: *anyopaque, caller_origin: []const u8, space: []const u8, name: []const u8, _: elu.Grants, _: std.mem.Allocator) ?elu.SourceRes {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = caller_origin;
+            if (std.mem.eql(u8, space, "pkg") and std.mem.eql(u8, name, "pair")) {
+                self.seen_pkg = true;
+                return .{
+                    .src = "[type Pair [node :a i64 :b i64]]\n:mk [lambda [x i64 y i64] [node :a x :b y] Pair]\n:sum [lambda [p Pair] [+ [p :a] [p :b]] i64]\n",
+                    .origin = "pkg:pair",
+                };
+            }
+            return null;
+        }
+    };
+    var ctx: Ctx = .{};
+    rt.setSourceResolver(Ctx.resolve, &ctx);
+    const src =
+        \\[let [:mk :sum :Pair] [import :pair]]
+        \\[let use [lambda [p Pair] [sum p] i64]]
+        \\[use [mk 19 23]]
+    ;
+    const v = try runDone(&rt, src, .{ .fuel = 100_000, .bytes = 1 << 20 });
+    try testing.expect(ctx.seen_pkg);
+    try testing.expectEqual(@as(i64, 42), @as(i64, @bitCast(v.bits)));
+}

@@ -101,10 +101,21 @@ pub fn build(b: *std.Build) void {
         .unwind_tables = if (small) .none else null,
         .omit_frame_pointer = if (small) true else null,
     });
-    host_mod.addAnonymousImport("elu_package", .{ .root_source_file = b.path("build.zig.zon") });
     addStdImports(b, host_mod);
 
-    const exe = b.addExecutable(.{ .name = "elu", .root_module = host_mod });
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli.zig"),
+        .link_libc = true,
+        .imports = &.{ .{ .name = "elu", .module = elu_mod }, .{ .name = "host", .module = host_mod } },
+        .target = target,
+        .optimize = optimize,
+        .strip = small,
+        .unwind_tables = if (small) .none else null,
+        .omit_frame_pointer = if (small) true else null,
+    });
+    cli_mod.addAnonymousImport("elu_package", .{ .root_source_file = b.path("build.zig.zon") });
+
+    const exe = b.addExecutable(.{ .name = "elu", .root_module = cli_mod });
     if (small) {
         exe.link_gc_sections = true;
         exe.link_function_sections = true;

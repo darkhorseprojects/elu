@@ -67,6 +67,15 @@ const Writer = struct {
     }
 };
 
+fn readHdr(rd: *Reader, exp_kind: ?u8) !Hdr {
+    const hdr = try rd.val(Hdr);
+    if (!std.mem.eql(u8, &hdr.magic, MAGIC) or hdr.ver != VERSION or hdr.kind != (exp_kind orelse hdr.kind) or hdr.kind > 1) return error.MalformedGraph;
+    if (hdr.ntypes > 65536 or hdr.nsyms > 65536 or hdr.nunits > 1024 or hdr.nrecs > 1_000_000) return error.MalformedGraph;
+    return hdr;
+}
+fn fnIndex(fp: *const emit.Fn) !u32 {
+    return @intCast(std.mem.indexOfScalar(*emit.Fn, fp.unit.fns, @constCast(fp)) orelse return error.UnserializableValue);
+}
 fn resolveTypedRef(types: *const ty.Table, ptrs: []const u64, slot: *u64, expected_ty: TypeId, allow_null: bool) !void {
     if (slot.* == 0) return if (allow_null or types.get(expected_ty).kind == .opt) {} else error.MalformedGraph;
     if (elu.hostId(slot.*) != null or slot.* > ptrs.len) return error.MalformedGraph;
@@ -206,11 +215,7 @@ const Encoder = struct {
         if (d.kind == .any) self.recs.items[id - 1].length = try self.addType(h.length, 0);
         if (d.kind == .fn_type) {
             const fp: *const emit.Fn = @ptrFromInt(std.mem.readInt(u64, pay[0..8], .little));
-            const ui = try self.addUnit(fp.unit);
-            const fi: u32 = for (fp.unit.fns, 0..) |f, i| {
-                if (f == fp) break @intCast(i);
-            } else return error.UnserializableValue;
-            std.mem.writeInt(u64, pay[0..8], (@as(u64, ui) << 32) | fi, .little);
+            std.mem.writeInt(u64, pay[0..8], (@as(u64, try self.addUnit(fp.unit)) << 32) | try fnIndex(fp), .little);
             for (fp.captures, 0..) |ct, i| std.mem.writeInt(u64, pay[(1 + i) * 8 ..][0..8], try self.encodeVal(ct, std.mem.readInt(u64, pay[(1 + i) * 8 ..][0..8], .little), depth + 1), .little);
         } else try self.types.forEachSlot(.all, h.ty, h.length, pay.ptr, EncCb{ .e = self, .depth = depth }, encSlotCb);
         self.recs.items[id - 1].pay = pay;
@@ -250,7 +255,7 @@ const Encoder = struct {
 };
 
 pub fn view(alloc: std.mem.Allocator, m: *const Machine, root: elu.Value, opts: ViewOpts) ![]u8 {
-    if (root.ty == ty.HANDLE) return viewMachineDepth(alloc, m.getChildConst(root.bits) orelse return error.InvalidHandle, opts, 0);
+    if (root.ty == ty.HANDLE) return viewMachineDepth(alloc, m.getChild(root.bits) orelse return error.InvalidHandle, opts, 0);
     var enc: Encoder = .{ .alloc = alloc, .m = m, .types = &m.rt.types, .work_left = opts.fuel_limit, .payer = opts.payer };
     defer enc.deinit();
     const rty = try enc.addType(root.ty, 0);
@@ -273,9 +278,7 @@ fn viewMachineDepth(alloc: std.mem.Allocator, ch: *const Machine, opts: ViewOpts
     defer eslots.deinit(alloc);
     for (ch.frames.items) |fr| {
         const ui = try enc.addUnit(fr.func.unit);
-        const fi: u32 = for (fr.func.unit.fns, 0..) |f, i| {
-            if (f == fr.func) break @intCast(i);
-        } else return error.UnserializableValue;
+        const fi = try fnIndex(fr.func);
         const yi = fr.func.yieldIdx(fr.resume_off) orelse return error.UnserializableValue;
         const cl_ref: u32 = if (fr.closure != 0) try enc.addObj(fr.closure, 0) else 0;
         const off: u32 = @intCast(eslots.items.len);
@@ -325,9 +328,7 @@ const DecState = struct {
     }
 };
 fn decodeCommon(m: *Machine, alloc: std.mem.Allocator, rd: *Reader, exp_kind: ?u8) !DecState {
-    const hdr = try rd.val(Hdr);
-    if (!std.mem.eql(u8, &hdr.magic, MAGIC) or hdr.ver != VERSION or hdr.kind != (exp_kind orelse hdr.kind) or hdr.kind > 1) return error.MalformedGraph;
-    if (hdr.ntypes > 65536 or hdr.nsyms > 65536 or hdr.nunits > 1024 or hdr.nrecs > 1_000_000) return error.MalformedGraph;
+    const hdr = try readHdr(rd, exp_kind);
     try m.chargeFuel(1 + hdr.ntypes + hdr.nsyms + hdr.nrecs);
     const tmap = try readTypes(m.rt, alloc, rd, hdr.ntypes);
     errdefer alloc.free(tmap);
@@ -460,7 +461,7 @@ fn restoreMachineDepth(rt: *elu.Runtime, bytes: []const u8, allowance: elu.Allow
         var cl: u64 = fr.closure_ref;
         if (cl != 0) try resolveTypedRef(&rt.types, dec.ptrs, &cl, fp.sig, false);
         for (fp.slots, 0..) |st, si| if (st != ty.HANDLE) try decodeVal(&rt.types, dec.ptrs, dec.smap, &m.slots.items[fr.slots_off + si], st, true);
-        m.frames.append(alloc, .{ .func = fp, .closure = cl, .slots_off = fr.slots_off, .resume_off = fp.yields[fr.yield_idx].off, .ret_slot = fr.ret_slot, .own_closure = cl != 0 }) catch return error.MemoryExhausted;
+        m.frames.append(alloc, .{ .func = fp, .closure = cl, .slots_off = fr.slots_off, .resume_off = fp.yields[fr.yield_idx], .ret_slot = fr.ret_slot, .own_closure = cl != 0 }) catch return error.MemoryExhausted;
     }
     for (0..dec.hdr.rty_or_handles) |_| {
         const tag = try rd.val(u8);
@@ -479,8 +480,8 @@ fn restoreMachineDepth(rt: *elu.Runtime, bytes: []const u8, allowance: elu.Allow
 }
 pub fn peekRootType(rt: *elu.Runtime, alloc: std.mem.Allocator, bytes: []const u8) !TypeId {
     var rd: Reader = .{ .bytes = bytes };
-    const hdr = try rd.val(Hdr);
-    if (!std.mem.eql(u8, &hdr.magic, MAGIC) or hdr.ver != VERSION or hdr.kind != 0 or hdr.ntypes > 65536 or hdr.rty_or_handles >= hdr.ntypes) return error.MalformedGraph;
+    const hdr = try readHdr(&rd, 0);
+    if (hdr.rty_or_handles >= hdr.ntypes) return error.MalformedGraph;
     const tmap = try readTypes(rt, alloc, &rd, hdr.ntypes);
     defer alloc.free(tmap);
     return tmap[hdr.rty_or_handles];

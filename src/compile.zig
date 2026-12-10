@@ -3,116 +3,35 @@ const elu = @import("elu.zig");
 const ty = @import("type.zig");
 const emit = @import("emit.zig");
 const graph = @import("graph.zig");
+const parse = @import("parse.zig");
 
 const TypeId = ty.TypeId;
 const Fn = emit.Fn;
 const NONE = emit.NONE;
 const MAX_ARITY = emit.MAX_ARITY;
-const MAX_COMPILE_DEPTH: usize = 128;
+const MAX_COMPILE_DEPTH = parse.MAX_COMPILE_DEPTH;
+const NodeKind = parse.NodeKind;
+const Node = parse.Node;
 
-pub const CompileError = error{ SyntaxError, UnboundIdentifier, TypeMismatch, ArityMismatch, InvalidForm, InvalidType, AuthorityDenied, InvalidUtf8, OutOfMemory };
+pub const CompileError = parse.CompileError;
 pub const Env = union(enum) { none, graph: []const u8, live: TypeId };
-pub const CompileOpts = struct { expected: ?TypeId = null, grants: elu.Grants = elu.ALL_GRANTS, env: Env = .none, pinned_imports: ?[]const emit.Import = null, max_bytes: usize = std.math.maxInt(usize), diag: ?*elu.Diag = null };
-
-const Res = struct { s: u16, t: TypeId, fn_meta: ?*const Fn = null };
-const NodeKind = enum { list, ident, sym, str, raw, int, flt };
-const Node = struct { kind: NodeKind, text: []const u8 = "", items: []const Node = &.{}, off: u32 = 0, len: u16 = 1, end_off: u32 = 0 };
-
-fn lineAt(src: []const u8, off: usize) u32 {
-    return @intCast(std.mem.count(u8, src[0..@min(off, src.len)], "\n") + 1);
-}
-fn captureErr(src: []const u8, off_u32: u32, span_u16: u16, diag: *elu.Diag, origin: []const u8) void {
-    const off = @min(@as(usize, off_u32), src.len);
-    const pre = src[0..off];
-    const line_start: usize = if (std.mem.lastIndexOfScalar(u8, pre, '\n')) |nl| nl + 1 else 0;
-    const line_end: usize = std.mem.indexOfScalarPos(u8, src, line_start, '\n') orelse src.len;
-    diag.setLoc(origin, @intCast(std.mem.count(u8, pre, "\n") + 1), @intCast(off - line_start + 1), @intCast(@min(@as(usize, span_u16), @max(@as(usize, 1), line_end -| off))), src[line_start..line_end]);
-}
-
-const Parser = struct {
-    alloc: std.mem.Allocator,
-    src: []const u8,
-    pos: usize = 0,
-    depth: usize = 0,
-    err_off: u32 = 0,
-    err_len: u16 = 1,
-    fn skipWs(self: *Parser) void {
-        while (self.pos < self.src.len) {
-            const c = self.src[self.pos];
-            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') self.pos += 1 else if (c == '#') {
-                while (self.pos < self.src.len and self.src[self.pos] != '\n') self.pos += 1;
-            } else break;
-        }
-    }
-    fn parseList(self: *Parser, until_close: bool) CompileError![]const Node {
-        var out: std.ArrayList(Node) = .empty;
-        while (true) {
-            self.skipWs();
-            if (self.pos >= self.src.len) {
-                self.err_off = @intCast(self.src.len);
-                self.err_len = 1;
-                return if (until_close) error.SyntaxError else out.items;
-            }
-            if (self.src[self.pos] == ']') {
-                self.err_off = @intCast(self.pos);
-                self.err_len = 1;
-                if (!until_close) return error.SyntaxError;
-                self.pos += 1;
-                return out.items;
-            }
-            try out.append(self.alloc, try self.parseOne());
-        }
-    }
-    fn parseOne(self: *Parser) CompileError!Node {
-        const s = self.pos;
-        const c = self.src[s];
-        if (c == '[') {
-            if (self.depth >= MAX_COMPILE_DEPTH) {
-                self.err_off = @intCast(s);
-                return error.SyntaxError;
-            }
-            self.pos += 1;
-            self.depth += 1;
-            const items = try self.parseList(true);
-            self.depth -= 1;
-            return .{ .kind = .list, .items = items, .off = @intCast(s), .len = 1, .end_off = @intCast(self.pos) };
-        }
-        if (c == '"') {
-            self.pos += 1;
-            while (self.pos < self.src.len and self.src[self.pos] != '"') : (self.pos += 1) if (self.src[self.pos] == '\\' and self.pos + 1 < self.src.len) {
-                self.pos += 1;
-            };
-            if (self.pos < self.src.len) self.pos += 1;
-            return .{ .kind = .str, .text = self.src[s..self.pos], .off = @intCast(s), .len = @intCast(@min(self.pos - s, 160)), .end_off = @intCast(self.pos) };
-        }
-        if (c == '`') {
-            var nq: usize = 0;
-            while (self.pos < self.src.len and self.src[self.pos] == '`') : (nq += 1) self.pos += 1;
-            var run: usize = 0;
-            while (self.pos < self.src.len) : (self.pos += 1) {
-                run = if (self.src[self.pos] == '`') run + 1 else 0;
-                if (run == nq) {
-                    self.pos += 1;
-                    break;
-                }
-            }
-            return .{ .kind = .raw, .text = self.src[s..self.pos], .off = @intCast(s), .len = @intCast(@min(self.pos - s, 160)), .end_off = @intCast(self.pos) };
-        }
-        while (self.pos < self.src.len and std.mem.indexOfScalar(u8, " \t\r\n[]#\"`", self.src[self.pos]) == null) self.pos += 1;
-        const txt = self.src[s..self.pos];
-        const tlen: u16 = @intCast(@min(txt.len, 160));
-        if (txt[0] == ':') return .{ .kind = .sym, .text = txt[1..], .off = @intCast(s), .len = tlen, .end_off = @intCast(self.pos) };
-        const d0 = if (txt[0] == '-' and txt.len > 1) txt[1] else txt[0];
-        const kind: NodeKind = if (d0 >= '0' and d0 <= '9') (if (std.mem.indexOfAny(u8, txt, ".eE") != null and !(txt.len > 2 and txt[0] == '0' and (txt[1] == 'x' or txt[1] == 'X'))) .flt else .int) else .ident;
-        return .{ .kind = kind, .text = txt, .off = @intCast(s), .len = tlen, .end_off = @intCast(self.pos) };
-    }
+pub const CompileOpts = struct {
+    expected: ?TypeId = null,
+    grants: elu.Grants = elu.ALL_GRANTS,
+    env: Env = .none,
+    pinned_imports: ?[]const emit.Import = null,
+    max_bytes: usize = std.math.maxInt(usize),
+    diag: ?*elu.Diag = null,
+    origin: []const u8 = "<main>",
 };
 
+const TypeExport = struct { name: []const u8, ty: TypeId };
+const Res = struct { s: u16, t: TypeId, fn_meta: ?*const Fn = null, mod_types: []const TypeExport = &.{} };
 const bin_ops = std.StaticStringMap(emit.Op).initComptime(.{ .{ "+", .add }, .{ "-", .sub }, .{ "*", .mul }, .{ "/", .div }, .{ "%", .rem }, .{ "band", .band }, .{ "bor", .bor }, .{ "bxor", .bxor }, .{ "shl", .shl }, .{ "shr", .shr }, .{ "=", .eq }, .{ "<", .lt }, .{ "<=", .le } });
 const prim_types = std.StaticStringMap(TypeId).initComptime(.{ .{ "void", ty.UNIT }, .{ "bool", ty.BOOL }, .{ "symbol", ty.SYMBOL }, .{ "text", ty.TEXT }, .{ "never", ty.NEVER }, .{ "any", ty.ANY }, .{ "f32", ty.F32 }, .{ "f64", ty.F64 }, .{ "handle", ty.HANDLE } });
 const Prim = enum { let, type, lambda, @"if", when, cond, case, import, cast, bits, vec, node, put, len, copy, clone, spawn, step, view, restore, fail };
 const Var = struct { name: []const u8, kind: union(enum) { slot: u16, type_val: TypeId }, pure_fn: bool = false, fn_mut: u32 = 0 };
-const ModEntry = struct { space: []const u8, name: []const u8, f: *emit.Fn, rty: TypeId };
+const ModEntry = struct { origin: []const u8, f: *emit.Fn, types: []const TypeExport = &.{} };
 
 const CompCtx = struct {
     rt: *elu.Runtime,
@@ -151,7 +70,6 @@ const FnB = struct {
     b: emit.Builder,
     vars: std.ArrayList(Var) = .empty,
     caps: std.ArrayList(u16) = .empty,
-    cap_slots: std.ArrayList(u16) = .empty,
     fresh_vecs: std.ArrayList(u16) = .empty,
     mut_mask: u32 = 0,
     has_effect: bool = false,
@@ -171,7 +89,7 @@ const FnB = struct {
     fn emitRt(self: *FnB, tag: elu.OpTag, rty: TypeId, a: u16, x: u16, bv: u64, cv: u64) !u16 {
         const dst = try self.b.allocSlot(rty);
         const res = (tag == .call and cv == 0) or tag == .step;
-        try self.b.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(tag, dst, a, x), bv, cv, 1, res, if (res) dst else std.math.maxInt(u32));
+        try self.b.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(tag, dst, a, x), bv, cv, 1, res);
         return dst;
     }
     fn emitBytes(self: *FnB, dt: TypeId, bs: []const u8) !u16 {
@@ -199,19 +117,17 @@ const FnB = struct {
                 try self.caps.append(self.arena(), pv.kind.slot);
                 break :blk self.caps.items.len - 1;
             });
-            const cs = try self.emitRt(.load_cap, psl.ty, ci, 0, 0, 0);
-            try self.cap_slots.append(self.arena(), cs);
-            return .{ .name = name, .kind = .{ .slot = cs }, .pure_fn = pv.pure_fn, .fn_mut = pv.fn_mut };
+            return .{ .name = name, .kind = .{ .slot = try self.emitRt(.load_cap, psl.ty, ci, 0, 0, 0) }, .pure_fn = pv.pure_fn, .fn_mut = pv.fn_mut };
         };
         return null;
     }
-    fn finalize(self: *FnB, rty: TypeId, src: []const u8) !*Fn {
+    fn finalize(self: *FnB, rty: TypeId) !*Fn {
         const cap_tys = try self.arena().alloc(TypeId, self.caps.items.len);
         if (self.parent) |par| for (self.caps.items, 0..) |cs, i| {
             cap_tys[i] = par.b.slots.items[cs].ty;
         };
         const fn_name = if (self.self_name.len > 0) self.self_name else if (self.parent == null) "<entry>" else "<lambda>";
-        return self.b.finish(self.ctx.unit, &self.ctx.code_buf, &self.ctx.pending, .{ .sig = try self.selfSig(rty), .captures = cap_tys, .src = src, .origin = self.ctx.origin, .name = fn_name, .src_line = self.src_line, .mut_mask = self.mut_mask, .has_effect = self.has_effect });
+        return self.b.finish(self.ctx.unit, &self.ctx.code_buf, &self.ctx.pending, .{ .sig = try self.selfSig(rty), .captures = cap_tys, .origin = self.ctx.origin, .name = fn_name, .src_line = self.src_line, .mut_mask = self.mut_mask, .has_effect = self.has_effect });
     }
     fn noteWrite(self: *FnB, slot: u16) void {
         if (slot < self.nparams) {
@@ -234,6 +150,14 @@ fn bodyHasHardEffect(nodes: []const Node) bool {
 fn findVarUp(fb: *const FnB, name: []const u8) ?Var {
     var cur: ?*const FnB = fb;
     while (cur) |f| : (cur = f.parent) if (f.findVar(name, false)) |v| return v;
+    return null;
+}
+fn findTypeExport(ts: []const TypeExport, name: []const u8) ?TypeId {
+    var i = ts.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.mem.eql(u8, ts[i].name, name)) return ts[i].ty;
+    }
     return null;
 }
 fn isPureCallee(fb: *const FnB, n: Node) bool {
@@ -333,42 +257,6 @@ fn parseType(fb: *FnB, n: Node) CompileError!TypeId {
     }
     return error.InvalidType;
 }
-fn readTextLit(alloc: std.mem.Allocator, n: Node) CompileError![]const u8 {
-    if (n.kind == .raw) {
-        var nq: usize = 0;
-        while (nq < n.text.len and n.text[nq] == '`') : (nq += 1) {}
-        if (nq == 0 or n.text.len < nq * 2) return error.SyntaxError;
-        for (n.text[n.text.len - nq ..]) |ch| if (ch != '`') return error.SyntaxError;
-        const inner = std.mem.trim(u8, n.text[nq .. n.text.len - nq], " \t\r\n");
-        return if (std.unicode.utf8ValidateSlice(inner)) try alloc.dupe(u8, inner) else error.InvalidUtf8;
-    }
-    if (n.kind != .str or n.text.len < 2 or n.text[0] != '"' or n.text[n.text.len - 1] != '"') return error.SyntaxError;
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 1;
-    while (i + 1 < n.text.len) : (i += 1) {
-        if (n.text[i] == '\\' and i + 2 < n.text.len) {
-            i += 1;
-            try out.append(alloc, switch (n.text[i]) {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '\\' => '\\',
-                '"' => '"',
-                else => n.text[i],
-            });
-        } else try out.append(alloc, n.text[i]);
-    }
-    return if (std.unicode.utf8ValidateSlice(out.items)) out.items else error.InvalidUtf8;
-}
-fn parseLitBits(types: *const ty.Table, n: Node, target: TypeId) CompileError!u64 {
-    const d = types.get(target);
-    if (d.kind == .float) {
-        const fv = std.fmt.parseFloat(f64, n.text) catch return error.SyntaxError;
-        return if (d.bits == 32) @as(u32, @bitCast(@as(f32, @floatCast(fv)))) else @bitCast(fv);
-    }
-    if (d.kind != .int) return error.TypeMismatch;
-    return elu.packInt(d, std.fmt.parseInt(i128, n.text, 0) catch return error.SyntaxError) catch return error.InvalidType;
-}
 
 fn compileNodeBody(fb: *FnB, nodes: []const Node, is_root: bool, expected: ?TypeId, tail: bool, is_node_form: bool) CompileError!Res {
     const types = &fb.ctx.rt.types;
@@ -440,9 +328,9 @@ fn compileExpr(fb: *FnB, n: Node, expected: ?TypeId, tail: bool, bind_name: []co
         .int, .flt => blk: {
             const def_t = if (n.kind == .int) ty.I64 else ty.F64;
             const target = if (inner_exp) |e| (if (types.get(e).kind == (if (n.kind == .int) ty.Kind.int else ty.Kind.float)) e else def_t) else def_t;
-            break :blk .{ .s = try fb.b.allocImm(target, try parseLitBits(types, n, target)), .t = target };
+            break :blk .{ .s = try fb.b.allocImm(target, try parse.parseLitBits(types, n, target)), .t = target };
         },
-        .str, .raw => .{ .s = try fb.emitBytes(ty.TEXT, try readTextLit(fb.arena(), n)), .t = ty.TEXT },
+        .str, .raw => .{ .s = try fb.emitBytes(ty.TEXT, try parse.readTextLit(fb.arena(), n)), .t = ty.TEXT },
         .sym => .{ .s = try fb.b.allocImm(ty.SYMBOL, try fb.ctx.rt.internSymbol(n.text)), .t = ty.SYMBOL },
         .ident => blk: {
             if (std.mem.eql(u8, n.text, "nil")) {
@@ -474,7 +362,7 @@ fn compileExpr(fb: *FnB, n: Node, expected: ?TypeId, tail: bool, bind_name: []co
         return error.TypeMismatch;
     };
     if (tail and out_s != NONE) try fb.b.emitRet(out_s);
-    return .{ .s = if (tail) NONE else out_s, .t = e };
+    return .{ .s = if (tail) NONE else out_s, .t = e, .fn_meta = r.fn_meta, .mod_types = r.mod_types };
 }
 
 fn compileBinOperands(fb: *FnB, a_n: Node, b_n: Node, exp_a: ?TypeId) CompileError!struct { u16, u16 } {
@@ -489,7 +377,7 @@ fn compileBinOperands(fb: *FnB, a_n: Node, b_n: Node, exp_a: ?TypeId) CompileErr
     if (exp_a == null and (a_n.kind == .int or a_n.kind == .flt)) {
         const b = try fb.val(b_n, null);
         const bt = fb.b.slotTy(b);
-        return .{ try fb.b.allocImm(bt, parseLitBits(types, a_n, bt) catch |e| {
+        return .{ try fb.b.allocImm(bt, parse.parseLitBits(types, a_n, bt) catch |e| {
             fb.ctx.diag.setType(types, if (a_n.kind == .int) ty.I64 else ty.F64, bt);
             return e;
         }), b };
@@ -513,16 +401,18 @@ fn compileCallArgs(fb: *FnB, arg_nodes: []const Node, param_tys: []const TypeId,
 fn emitCmpBr(fb: *FnB, op: emit.Op, a: u16, b: u16) CompileError!usize {
     return if (fb.b.isFastCmp(op, fb.b.slotTy(a))) fb.b.emitFastCmpBr(op, a, b) else fb.b.emitBrFalse(try fb.emitRt(.bin, ty.BOOL, a, b, @backingInt(op), 0));
 }
-fn resolveImportSrc(fb: *FnB, sp: []const u8, nm: []const u8) CompileError![]const u8 {
+fn resolveImportSrc(fb: *FnB, sp: []const u8, nm: []const u8) CompileError!elu.SourceRes {
     if (fb.ctx.opts.pinned_imports) |pi| {
-        for (pi) |imp| if (std.mem.eql(u8, imp.space, sp) and std.mem.eql(u8, imp.name, nm)) return imp.src;
+        for (pi) |imp| if (std.mem.eql(u8, imp.space, sp) and std.mem.eql(u8, imp.name, nm)) return .{ .src = imp.src, .origin = try std.fmt.allocPrint(fb.arena(), "{s}/{s}", .{ sp, nm }) };
         return error.UnboundIdentifier;
     }
-    for (fb.ctx.imports.items) |imp| if (std.mem.eql(u8, imp.space, sp) and std.mem.eql(u8, imp.name, nm)) return imp.src;
     const r = fb.ctx.rt.src_resolver orelse return error.UnboundIdentifier;
-    const msrc = r(fb.ctx.rt.src_ctx.?, sp, nm, fb.ctx.opts.grants, fb.arena()) orelse return error.UnboundIdentifier;
-    try fb.ctx.imports.append(fb.arena(), .{ .space = try fb.arena().dupe(u8, sp), .name = try fb.arena().dupe(u8, nm), .src = try fb.arena().dupe(u8, msrc) });
-    return msrc;
+    const res = r(fb.ctx.rt.src_ctx.?, fb.ctx.origin, sp, nm, fb.ctx.opts.grants, fb.arena()) orelse return error.UnboundIdentifier;
+    const dup = for (fb.ctx.imports.items) |imp| {
+        if (std.mem.eql(u8, imp.space, sp) and std.mem.eql(u8, imp.name, nm)) break true;
+    } else false;
+    if (!dup) try fb.ctx.imports.append(fb.arena(), .{ .space = try fb.arena().dupe(u8, sp), .name = try fb.arena().dupe(u8, nm), .src = try fb.arena().dupe(u8, res.src) });
+    return res;
 }
 fn compileHostTree(fb: *FnB, prefix: []const u8) CompileError!Res {
     const rt = fb.ctx.rt;
@@ -603,13 +493,17 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                 .let, .type => blk: {
                     if (args.len != 2) return error.SyntaxError;
                     if (p == .let and args[0].kind == .list) {
-                        const obj = try fb.val(args[1], null);
-                        const ot = fb.b.slotTy(obj);
+                        const rhs = try compileExpr(fb, args[1], null, false, "");
+                        if (rhs.s == NONE) return error.InvalidForm;
+                        const ot = fb.b.slotTy(rhs.s);
                         if (!types.isRecord(ot)) return error.TypeMismatch;
                         for (args[0].items) |kn| {
                             const nm = (try fb.ctx.expectKind(kn, .sym)).text;
-                            const fi = types.fieldIndex(ot, nm) orelse return error.InvalidForm;
-                            try fb.vars.append(fb.arena(), .{ .name = nm, .kind = .{ .slot = try fb.b.emitFieldGet(obj, @intCast(fi), types.get(ot).fields[fi].ty) } });
+                            if (types.fieldIndex(ot, nm)) |fi| {
+                                try fb.vars.append(fb.arena(), .{ .name = nm, .kind = .{ .slot = try fb.b.emitFieldGet(rhs.s, @intCast(fi), types.get(ot).fields[fi].ty) } });
+                            } else if (findTypeExport(rhs.mod_types, nm)) |tid| {
+                                try fb.vars.append(fb.arena(), .{ .name = nm, .kind = .{ .type_val = tid } });
+                            } else return error.InvalidForm;
                         }
                     } else {
                         const nm = (try fb.ctx.expectKind(args[0], .ident)).text;
@@ -623,8 +517,8 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                 },
                 .import => blk: {
                     if (args.len < 1) return error.SyntaxError;
-                    const sp = (try fb.ctx.expectKind(args[0], .sym)).text;
-                    if (std.mem.eql(u8, sp, "host")) {
+                    const sp0 = (try fb.ctx.expectKind(args[0], .sym)).text;
+                    if (std.mem.eql(u8, sp0, "host")) {
                         var path: std.ArrayList(u8) = .empty;
                         for (args[1..]) |seg_n| {
                             if (path.items.len > 0) try path.append(fb.arena(), '/');
@@ -632,17 +526,16 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                         }
                         break :blk try compileHostTree(fb, path.items);
                     }
-                    if (args.len != 2) return error.SyntaxError;
-                    const nm = if (std.mem.eql(u8, sp, "file")) try readTextLit(fb.arena(), args[1]) else (try fb.ctx.expectKind(args[1], .sym)).text;
+                    if (args.len > 2) return error.SyntaxError;
+                    const sp = if (args.len == 1) "pkg" else sp0;
+                    const nm = if (args.len == 1) sp0 else if (std.mem.eql(u8, sp, "file")) try parse.readTextLit(fb.arena(), args[1]) else (try fb.ctx.expectKind(args[1], .sym)).text;
+                    const res = try resolveImportSrc(fb, sp, nm);
                     const entry = for (fb.ctx.mods.items) |me| {
-                        if (std.mem.eql(u8, me.space, sp) and std.mem.eql(u8, me.name, nm)) break me;
+                        if (std.mem.eql(u8, me.origin, res.origin)) break me;
                     } else mblk: {
-                        const msrc = try resolveImportSrc(fb, sp, nm);
-                        var obuf: [256]u8 = undefined;
-                        const mod_origin = std.fmt.bufPrint(&obuf, "{s}/{s}", .{ sp, nm }) catch nm;
                         const prev = .{ fb.ctx.origin, fb.ctx.cur_src, fb.ctx.last_node };
-                        fb.ctx.origin = mod_origin;
-                        fb.ctx.cur_src = msrc;
+                        fb.ctx.origin = res.origin;
+                        fb.ctx.cur_src = res.src;
                         defer {
                             fb.ctx.origin = prev[0];
                             fb.ctx.cur_src = prev[1];
@@ -650,22 +543,25 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                         }
                         var m_ast = std.heap.ArenaAllocator.init(fb.ctx.alloc);
                         defer m_ast.deinit();
-                        var mp: Parser = .{ .alloc = m_ast.allocator(), .src = msrc };
+                        var mp: parse.Parser = .{ .alloc = m_ast.allocator(), .src = res.src };
                         const mnodes = mp.parseList(false) catch |e| {
-                            if (fb.ctx.diag.line == 0) captureErr(msrc, mp.err_off, mp.err_len, fb.ctx.diag, mod_origin);
+                            if (fb.ctx.diag.line == 0) parse.captureErr(res.src, mp.err_off, mp.err_len, fb.ctx.diag, res.origin);
                             return e;
                         };
-                        errdefer if (fb.ctx.diag.line == 0) captureErr(msrc, fb.ctx.last_node.off, fb.ctx.last_node.len, fb.ctx.diag, mod_origin);
+                        errdefer if (fb.ctx.diag.line == 0) parse.captureErr(res.src, fb.ctx.last_node.off, fb.ctx.last_node.len, fb.ctx.diag, res.origin);
                         var mfb: FnB = .{ .ctx = fb.ctx, .b = emit.Builder.init(fb.ctx.alloc, fb.arena(), types) };
                         defer mfb.b.deinit();
                         try mfb.b.begin(0);
                         const mr = try compileNodeBody(&mfb, mnodes, true, null, true, false);
-                        const me: ModEntry = .{ .space = try fb.arena().dupe(u8, sp), .name = try fb.arena().dupe(u8, nm), .f = try mfb.finalize(mr.t, msrc), .rty = mr.t };
+                        var texps: std.ArrayList(TypeExport) = .empty;
+                        for (mfb.vars.items) |v| if (v.kind == .type_val) try texps.append(fb.arena(), .{ .name = try fb.arena().dupe(u8, v.name), .ty = v.kind.type_val });
+                        const me: ModEntry = .{ .origin = try fb.arena().dupe(u8, res.origin), .f = try mfb.finalize(mr.t), .types = texps.items };
                         try fb.ctx.mods.append(fb.arena(), me);
                         break :mblk me;
                     };
+                    const rty = types.get(entry.f.sig).inner;
                     const cl = try fb.emitRt(.closure, entry.f.sig, 0, 0, @intFromPtr(entry.f), 0);
-                    break :blk .{ .s = try fb.emitRt(.call, entry.rty, cl, 0, 0, 0), .t = entry.rty };
+                    break :blk .{ .s = try fb.emitRt(.call, rty, cl, 0, 0, 0), .t = rty, .mod_types = entry.types };
                 },
                 .cast, .bits => blk: {
                     if (args.len != 2) return error.SyntaxError;
@@ -753,7 +649,7 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                 },
                 .fail => blk: {
                     if (args.len > 1) return error.SyntaxError;
-                    try fb.b.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.fail, 0, if (args.len == 1) try fb.val(args[0], ty.SYMBOL) else NONE, 0), 0, 0, 1, false, std.math.maxInt(u32));
+                    try fb.b.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.fail, 0, if (args.len == 1) try fb.val(args[0], ty.SYMBOL) else NONE, 0), 0, 0, 1, false);
                     break :blk .{ .s = NONE, .t = ty.NEVER };
                 },
             };
@@ -806,7 +702,7 @@ fn stepGet(fb: *FnB, obj: u16, kn: Node) CompileError!Res {
 fn compileLambda(fb: *FnB, node: Node, sname: []const u8) CompileError!Res {
     const items = node.items;
     if (items.len < 4 or items[1].kind != .list or (items[1].items.len & 1) != 0) return error.SyntaxError;
-    var child: FnB = .{ .ctx = fb.ctx, .parent = fb, .self_name = sname, .src_line = lineAt(fb.ctx.cur_src, node.off), .b = emit.Builder.init(fb.ctx.alloc, fb.arena(), &fb.ctx.rt.types) };
+    var child: FnB = .{ .ctx = fb.ctx, .parent = fb, .self_name = sname, .src_line = parse.lineAt(fb.ctx.cur_src, node.off), .b = emit.Builder.init(fb.ctx.alloc, fb.arena(), &fb.ctx.rt.types) };
     defer child.b.deinit();
     var pi: usize = 0;
     while (pi < items[1].items.len) : (pi += 2) {
@@ -819,7 +715,7 @@ fn compileLambda(fb: *FnB, node: Node, sname: []const u8) CompileError!Res {
     const body = items[2 .. items.len - 1];
     child.has_effect = bodyHasHardEffect(body);
     for (body, 0..) |bn, i| _ = try compileExpr(&child, bn, if (i + 1 == body.len) child.ret_ty else null, i + 1 == body.len, "");
-    const f = try child.finalize(child.ret_ty, fb.ctx.cur_src[node.off..node.end_off]);
+    const f = try child.finalize(child.ret_ty);
     const cp = if (child.caps.items.len > 0) @intFromPtr((try fb.arena().dupe(u16, child.caps.items)).ptr) else 0;
     return .{ .s = try fb.emitRt(.closure, f.sig, 0, @intCast(child.caps.items.len), @intFromPtr(f), cp), .t = f.sig, .fn_meta = f };
 }
@@ -927,13 +823,13 @@ fn compileMultiArm(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool, 
         var last_bool = false;
         if (is_case) {
             const ks: u16 = if (sd.kind == .text) blk: {
-                const bs = try readTextLit(fb.arena(), k);
+                const bs = try parse.readTextLit(fb.arena(), k);
                 for (seen_strs.items) |prev| if (std.mem.eql(u8, prev, bs)) return error.InvalidForm;
                 try seen_strs.append(fb.arena(), bs);
                 break :blk try fb.emitBytes(ty.TEXT, bs);
             } else blk: {
                 const kb: u64 = switch (sd.kind) {
-                    .int => if (k.kind == .int) try parseLitBits(types, k, st) else return error.TypeMismatch,
+                    .int => if (k.kind == .int) try parse.parseLitBits(types, k, st) else return error.TypeMismatch,
                     .bool => if (k.kind == .ident and std.mem.eql(u8, k.text, "true")) 1 else if (k.kind == .ident and std.mem.eql(u8, k.text, "false")) 0 else return error.TypeMismatch,
                     .symbol => if (k.kind == .sym) try fb.ctx.rt.internSymbol(k.text) else return error.TypeMismatch,
                     else => unreachable,
@@ -958,17 +854,13 @@ pub fn compile(rt: *elu.Runtime, alloc: std.mem.Allocator, src: []const u8, opts
     const diag = opts.diag orelse &rt.diag;
     diag.* = .{ .line = 0 };
     const mm = rt.mark();
-    errdefer {
-        rt.lockMeta();
-        rt.rollback(mm);
-        rt.unlockMeta();
-    }
-    const root_origin: []const u8 = if (opts.env == .graph) "<spawn>" else "<main>";
+    errdefer rt.rollbackLocked(mm);
+    const root_origin: []const u8 = if (opts.env == .graph) "<spawn>" else opts.origin;
     var ast = std.heap.ArenaAllocator.init(alloc);
     defer ast.deinit();
-    var parser: Parser = .{ .alloc = ast.allocator(), .src = src };
+    var parser: parse.Parser = .{ .alloc = ast.allocator(), .src = src };
     const nodes = parser.parseList(false) catch |e| {
-        if (diag.line == 0) captureErr(src, parser.err_off, parser.err_len, diag, root_origin);
+        if (diag.line == 0) parse.captureErr(src, parser.err_off, parser.err_len, diag, root_origin);
         return e;
     };
     const unit = try emit.CodeUnit.create(rt, opts.max_bytes);
@@ -979,7 +871,7 @@ pub fn compile(rt: *elu.Runtime, alloc: std.mem.Allocator, src: []const u8, opts
     unit.has_ext_bindings = opts.env == .live;
     var ctx: CompCtx = .{ .rt = rt, .alloc = alloc, .unit = unit, .opts = opts, .diag = diag, .origin = root_origin, .cur_src = src };
     defer ctx.deinit();
-    errdefer if (diag.line == 0) captureErr(ctx.cur_src, ctx.last_node.off, ctx.last_node.len, diag, ctx.origin);
+    errdefer if (diag.line == 0) parse.captureErr(ctx.cur_src, ctx.last_node.off, ctx.last_node.len, diag, ctx.origin);
     var fb: FnB = .{ .ctx = &ctx, .ret_ty = opts.expected orelse ty.UNIT, .b = emit.Builder.init(alloc, ua, &rt.types) };
     defer fb.b.deinit();
     var env_ty: ?TypeId = null;
@@ -1012,7 +904,7 @@ pub fn compile(rt: *elu.Runtime, alloc: std.mem.Allocator, src: []const u8, opts
         for (pi, 0..) |imp, i| imps[i] = .{ .space = try ua.dupe(u8, imp.space), .name = try ua.dupe(u8, imp.name), .src = try ua.dupe(u8, imp.src) };
         break :blk imps;
     } else ctx.imports.items;
-    const f = try fb.finalize(opts.expected orelse last.t, src);
+    const f = try fb.finalize(opts.expected orelse last.t);
     try unit.seal(ctx.code_buf.items, ctx.pending.items);
     return f;
 }

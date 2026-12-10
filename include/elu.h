@@ -100,24 +100,22 @@ uint8_t *elu_view_machine(const EluMachine *m, size_t *out_len);
 uint64_t elu_restore_machine(EluMachine *parent, const uint8_t *bytes, size_t len);
 void elu_bytes_free(uint8_t *ptr, size_t len);
 
-/* Native extension ABI (elu --ext libfoo.so / ELU_EXT) */
+/* Native extension ABI (declared via :ext in pkg.elu) */
 typedef EluHostCallback EluExtCb;
 
 typedef struct EluExtHost {
-    void *rt;
-    int32_t (*register_host)(void *rt, const char *name, const uint32_t *param_tys, size_t param_count, uint32_t ret_ty, EluExtCb cb, void *user_ctx);
+    EluRuntime *rt;
+    int32_t (*register_host)(EluRuntime *rt, const char *name, const uint32_t *param_tys, size_t param_count, uint32_t ret_ty, EluExtCb cb, void *user_ctx);
     int (*alloc_text)(EluMachine *m, const uint8_t *data, size_t len, EluValue *out);
     int (*alloc_bytes)(EluMachine *m, const uint8_t *data, size_t len, EluValue *out);
     int (*borrow_bytes)(const EluMachine *m, EluValue val, const uint8_t **out_ptr, size_t *out_len);
-    uint32_t (*vec_u8_ty)(void *rt);
     int (*register_handle)(EluMachine *m, void *ptr, void (*close_fn)(void *), uint8_t tag, uint64_t *out_handle);
     void *(*get_handle)(EluMachine *m, uint64_t handle, uint8_t tag);
     int (*close_handle)(EluMachine *m, uint64_t handle);
-    uint32_t (*intern_vec)(void *rt, uint32_t elem_ty);
-    uint32_t (*intern_opt)(void *rt, uint32_t inner_ty);
-    uint32_t (*intern_node)(void *rt, const char *const *names, const uint32_t *tys, size_t count);
-    int (*alloc_node)(EluMachine *m, uint32_t node_ty, const EluValue *vals, size_t count, EluValue *out);
-    int (*alloc_vec_ref)(EluMachine *m, uint32_t vec_ty, const EluValue *vals, size_t count, EluValue *out);
+    uint32_t (*intern_vec)(EluRuntime *rt, uint32_t elem_ty);
+    uint32_t (*intern_opt)(EluRuntime *rt, uint32_t inner_ty);
+    uint32_t (*intern_node)(EluRuntime *rt, const char *const *names, const uint32_t *tys, size_t count);
+    int (*alloc_slots)(EluMachine *m, uint32_t ty, const EluValue *vals, size_t count, EluValue *out);
 } EluExtHost;
 
 typedef bool (*EluExtInitFn)(const EluExtHost *host);

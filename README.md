@@ -37,28 +37,44 @@ Raw-string compilation with attenuated authority and isolated child machines (``
 
 ## Memory, Isolation & Auto-Parallelism
 
-- Each `Machine` owns a non-moving, budgeted atomic-RC `Pool` (`src/mem.zig`) with zero tracing/compacting GC pauses, deterministic release on frame exit/tail-loop/unwind, and runtime acyclicity checks on `[vec any]` mutation.
+- Each `Machine` (`src/machine.zig`) owns a non-moving, budgeted atomic-RC `Pool` (`src/mem.zig`) with zero tracing/compacting GC pauses, deterministic release on frame exit/tail-loop/unwind, and runtime acyclicity checks on `[vec any]` mutation.
 - Pure sibling calls (`k` in `2..8`) with disjoint mutable arguments automatically execute in parallel across on-demand OS threads (`par_group`, capped by `max_workers`) with carved local fuel slices and strict left-to-right error precedence.
-- Interned types and symbols live per `Runtime` (mutex-guarded with per-machine metadata quotas); for strict multi-tenant isolation, run untrusted tenants in separate `Runtime` instances.
-- Checkpoints (`ELUG` v1) serialize values, closures, pinned imports, suspended execution frames, recursive child machines, and reclaimed handle slots always with `0` grants; host handles, ambient grants, and active I/O yields are non-serializable.
+- Interned types and symbols live per `Runtime` (`src/elu.zig`, mutex-guarded with per-machine metadata quotas); for strict multi-tenant isolation, run untrusted tenants in separate `Runtime` instances.
+- Checkpoints (`ELUG` v1, `src/graph.zig`) serialize values, closures, pinned imports, suspended execution frames, recursive child machines, and reclaimed handle slots always with `0` grants; host handles, ambient grants, and active I/O yields are non-serializable.
 
 ## Compiler
 
-The compiler parses source into a `Node` AST and lowers it in one pass to executable native x86-64 (SysV/Win64), AArch64 (AAPCS64), or RISC-V 64 (RV64GC) machine code with no bytecode IR and no interpreter—using a single packed C-ABI runtime dispatcher (`rtOp`) and resumable yield points.
+The compiler parses source into a `Node` AST (`src/parse.zig`) and lowers it in one pass (`src/compile.zig`) to executable native x86-64 (SysV/Win64), AArch64 (AAPCS64), or RISC-V 64 (RV64GC) machine code (`src/emit.zig`, `src/native/*.zig`) with no bytecode IR and no interpreter—using a single packed C-ABI runtime dispatcher (`rtOp` in `src/ops.zig`) and resumable yield points.
 
 ```mermaid
 flowchart LR
-    src["Source (.elu)"] --> comp["AST parser & single-pass compiler (src/compile.zig)"]
+    src["Source (.elu)"] --> comp["Parser & single-pass compiler (src/parse.zig, src/compile.zig)"]
     comp --> emit["Unified native emitter (src/emit.zig)"]
     emit --> jit["Native x86-64 / AArch64 / RISC-V 64"]
-    jit -->|"scalar, field & loop ops"| run["Machine execution + fuel check"]
-    jit -->|"pool / calls / par_group / SIMD (rtOp)"| rt["Runtime & atomic-RC Pool (src/elu.zig, src/mem.zig)"]
+    jit -->|"scalar, field & loop ops"| run["Machine execution + fuel check (src/machine.zig)"]
+    jit -->|"pool / calls / par_group / SIMD (rtOp)"| rt["Runtime ops & atomic-RC Pool (src/ops.zig, src/mem.zig)"]
     rt --> jit
 ```
 
+## Packages (`pkg.elu`) & Native Extensions
+
+Packages are described by a root `pkg.elu` file (evaluated in a 0-grant sandboxed `Machine` by `src/pkg.zig`). A single manifest serves both roles—declaring dependencies pinned by git commit hash (`:git` + `:rev`, or `:path` for local development) and declaring a package's own `:entry`, optional `:build` command, and native `:ext` library stem:
+
+```elu
+:name    "my-app"
+:version "0.1.0"
+:entry   "src/main.elu"
+:deps    [node
+  :sqlite [node :git "https://github.com/darkhorseprojects/elu-sqlite" :rev "6a0564cbe52977aed3d7dda62b9bc413bc203215"]
+  :pa     [node :git "https://github.com/darkhorseprojects/portable-agents" :rev "32dbcdc16313de005f42684740d63d7217845a9f"]
+]
+```
+
+Import declared packages directly by name (`[import :sqlite]`, `[import :pa]`). Git dependencies are cached content-addressed under `$ELU_CACHE/p/<rev>/` (fallback `$XDG_CACHE_HOME/elu/p/<rev>/` or `~/.cache/elu/p/<rev>/`). When a dependency declares `:ext` (and optional `:build`), `elu` builds and dynamically loads its native extension automatically—no `--ext` CLI flag or `ELU_EXT` environment variable is needed.
+
 ## C Embedding API
 
-`zig build` installs the static library `zig-out/lib/libelu_core.a` alongside its C99 header `zig-out/include/elu.h` (source: `include/elu.h`, `src/c_api.zig`). Embedders can create runtimes (`elu_runtime_new`), register custom host callbacks (`elu_register_host`), open and step sandboxed machines (`elu_machine_open`, `elu_advance`, `elu_dispatch_yield`), inspect stack traces (`elu_stack_trace`), and serialize/restore `ELUG` v1 checkpoints (`elu_view`, `elu_restore`, `elu_view_machine`, `elu_restore_machine`). See `tests/c_api_test.c` for a complete example.
+`zig build` installs the static library `zig-out/lib/libelu_core.a` alongside its C99 header `zig-out/include/elu.h` (source: `include/elu.h`, `src/c_api.zig`). Embedders can create runtimes (`elu_runtime_new`), register custom host callbacks (`elu_register_host`), open and step sandboxed machines (`elu_machine_open`, `elu_advance`, `elu_dispatch_yield`), inspect stack traces (`elu_stack_trace`), and serialize/restore `ELUG` v1 checkpoints (`elu_view`, `elu_restore`, `elu_view_machine`, `elu_restore_machine`). Native extensions implement `bool elu_ext_init(const EluExtHost *host)` and use the runtime's unified handle table (`register_handle` / `get_handle` / `close_handle`) and `alloc_slots`. See `tests/c_api_test.c` for a complete example.
 
 ## Building and Running
 
@@ -68,15 +84,17 @@ Requires Zig 0.17.1:
 zig build -Doptimize=ReleaseSmall
 ```
 
-Run expressions, files, the REPL, or in-file tests:
+Manage packages or run expressions, files, the REPL, or in-file tests:
 
 ```sh
+./zig-out/bin/elu init [name]
+./zig-out/bin/elu add <name> <git-url|path> [--rev <sha>]
+./zig-out/bin/elu fetch
+./zig-out/bin/elu run [args...]
 ./zig-out/bin/elu "[+ 40 2]"
 ./zig-out/bin/elu path/to/file.elu
-./zig-out/bin/elu --ext path/to/libext.so path/to/file.elu
 ./zig-out/bin/elu repl
-./zig-out/bin/elu test
-./zig-out/bin/elu test path/to/file.elu
+./zig-out/bin/elu test [path/to/file.elu]
 ```
 
 Cross-compile with `-Dtarget`:
@@ -89,9 +107,9 @@ zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSmall
 
 Measured on Linux x86-64 (2 cores, Zig 0.17.1):
 
-- **Binary size (`ReleaseSmall`)**: `330 KB` full `elu` CLI (target native JIT backend + 16 LZ77-packed `std/*.elu` modules), `196 KB` `libelu_core.a`
-- **Source size (`zig fmt`)**: ~4.44k core LOC / ~5.03k total `src/` LOC
-- **Benchmarks (`ReleaseFast`)**: `~7.5 us` compile-to-native, `12.6 ms` 30M int loop, `15.2 ms` 30M float loop, `4.2 ms` 10M branches, `99.6%` of native Zig on 10M `f64` SIMD, `1.82x–1.91x` auto-parallel `fib(28)` on 2 cores
+- **Binary size (`ReleaseSmall`)**: `356 KB` full `elu` CLI (target native JIT backend + `pkg.elu` package manager + 16 LZ77-packed `std/*.elu` modules), `197 KB` `libelu_core.a`
+- **Source size (`zig fmt`)**: ~4.43k core LOC / ~5.31k total `src/` LOC (including `src/pkg.zig` and `src/cli.zig`)
+- **Benchmarks (`ReleaseFast`)**: `~7.1 us` compile-to-native, `1.92x` auto-parallel `fib(28)` on 2 cores
 
 ## Testing and Benchmarks
 

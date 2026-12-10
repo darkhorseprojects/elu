@@ -55,10 +55,8 @@ comptime {
     std.debug.assert(@sizeOf(ExecCtx) == 40 and @offsetOf(ExecCtx, "credit") == 0 and @offsetOf(ExecCtx, "result") == 8 and @offsetOf(ExecCtx, "resume_ptr") == 16 and @offsetOf(ExecCtx, "resume_off") == 24 and @offsetOf(ExecCtx, "machine") == 32);
 }
 pub const NativeFn = *const fn (*ExecCtx, [*]u64) callconv(.c) u32;
-pub const YieldKind = enum(u8) { entry, fuel, call };
-pub const YieldPoint = struct { off: u32 = 0, kind: YieldKind = .fuel, ret_slot: u32 = std.math.maxInt(u32) };
 pub const Import = struct { space: []const u8, name: []const u8, src: []const u8 };
-pub const FnMeta = struct { sig: TypeId, captures: []const TypeId, src: []const u8, origin: []const u8, name: []const u8, src_line: u32, mut_mask: u32 = 0, has_effect: bool = false };
+pub const FnMeta = struct { sig: TypeId, captures: []const TypeId, origin: []const u8, name: []const u8, src_line: u32, mut_mask: u32 = 0, has_effect: bool = false };
 
 pub const CodeUnit = struct {
     rt: *elu.Runtime,
@@ -88,13 +86,13 @@ pub const CodeUnit = struct {
     pub fn byteSize(self: *const CodeUnit) usize {
         return self.budget.used + self.page.len;
     }
-    pub fn addFn(self: *CodeUnit, scratch: std.mem.Allocator, code_buf: *std.ArrayList(u8), pending: *std.ArrayList(PendingFn), meta: FnMeta, bytes: []const u8, slots: []const TypeId, yields: []const YieldPoint) !*Fn {
+    pub fn addFn(self: *CodeUnit, scratch: std.mem.Allocator, code_buf: *std.ArrayList(u8), pending: *std.ArrayList(PendingFn), meta: FnMeta, bytes: []const u8, slots: []const TypeId, yields: []const u32) !*Fn {
         while ((code_buf.items.len & 15) != 0) try code_buf.append(scratch, 0);
         const off = code_buf.items.len;
         try code_buf.appendSlice(scratch, bytes);
         const a = self.arena.allocator();
         const f = try a.create(Fn);
-        f.* = .{ .sig = meta.sig, .code = &.{}, .slots = slots, .captures = meta.captures, .src = try a.dupe(u8, meta.src), .origin = if (meta.origin.len > 0) try a.dupe(u8, meta.origin) else "", .name = if (meta.name.len > 0) try a.dupe(u8, meta.name) else "", .src_line = meta.src_line, .mut_mask = meta.mut_mask, .has_effect = meta.has_effect, .yields = yields, .unit = self };
+        f.* = .{ .sig = meta.sig, .code = &.{}, .slots = slots, .captures = meta.captures, .origin = if (meta.origin.len > 0) try a.dupe(u8, meta.origin) else "", .name = if (meta.name.len > 0) try a.dupe(u8, meta.name) else "", .src_line = meta.src_line, .mut_mask = meta.mut_mask, .has_effect = meta.has_effect, .yields = yields, .unit = self };
         try pending.append(scratch, .{ .f = f, .off = off });
         return f;
     }
@@ -133,23 +131,18 @@ pub const Fn = struct {
     code: []const u8,
     slots: []const TypeId,
     captures: []const TypeId,
-    src: []const u8,
     origin: []const u8 = "",
     name: []const u8 = "",
     src_line: u32 = 1,
     mut_mask: u32 = 0,
     has_effect: bool = false,
-    yields: []const YieldPoint,
+    yields: []const u32,
     unit: *CodeUnit,
     pub inline fn call(self: *const Fn, ctx: *ExecCtx, slots_ptr: [*]u64) u32 {
         return @as(NativeFn, @ptrCast(@alignCast(self.code.ptr)))(ctx, slots_ptr);
     }
     pub fn yieldIdx(self: *const Fn, off: u32) ?u32 {
-        for (self.yields, 0..) |yp, i| if (yp.off == off) return @intCast(i);
-        return null;
-    }
-    pub fn findBySrc(self: *const Fn, s: []const u8) ?*const Fn {
-        for (self.unit.fns) |f| if (std.mem.eql(u8, f.src, s)) return f;
+        for (self.yields, 0..) |yoff, i| if (yoff == off) return @intCast(i);
         return null;
     }
 };
@@ -167,7 +160,7 @@ pub const Builder = struct {
     has_refs: bool = false,
     const Loc = union(enum) { gpr: u8, fp: u8, mem, imm: u64 };
     const Slot = struct { ty: TypeId, loc: Loc };
-    const Stub = struct { patch_off: usize, yp: YieldPoint, kind: enum { yield, loop, exit, cont } };
+    const Stub = struct { patch_off: usize, off: u32, kind: enum { yield, loop, exit, cont } };
 
     pub fn init(alloc: std.mem.Allocator, arena: std.mem.Allocator, types: *const ty.Table) Builder {
         return .{ .alloc = alloc, .arena = arena, .types = types, .em = Arch.Emitter.init(alloc) };
@@ -193,15 +186,6 @@ pub const Builder = struct {
                 break :blk if (sv >= std.math.minInt(i32) and sv <= std.math.maxInt(i32)) @intCast(sv) else null;
             },
             else => null,
-        };
-    }
-    pub fn isFastBin(self: *const Builder, op: Op, t: TypeId) bool {
-        const d = self.types.get(t);
-        if (d.kind == .float) return d.bits == 64 and (op == .add or op == .sub or op == .mul or op == .div);
-        return d.kind == .int and switch (op) {
-            .add, .sub, .mul, .band, .bor, .bxor => true,
-            .shl, .shr => d.bits == 64 and !d.signed,
-            else => false,
         };
     }
     pub fn isFastCmp(self: *const Builder, op: Op, t: TypeId) bool {
@@ -267,7 +251,7 @@ pub const Builder = struct {
     pub fn flushCost(self: *Builder, extra: u32, kind: @FieldType(Stub, "kind")) !void {
         const cost = self.span_cost + extra;
         self.span_cost = 0;
-        if (cost > 0) try self.stubs.append(self.alloc, .{ .patch_off = try self.em.subCredit(cost), .yp = .{ .off = @intCast(self.em.pos()) }, .kind = kind });
+        if (cost > 0) try self.stubs.append(self.alloc, .{ .patch_off = try self.em.subCredit(cost), .off = @intCast(self.em.pos()), .kind = kind });
     }
     pub fn emitJmp(self: *Builder) !usize {
         return self.em.jmp();
@@ -277,7 +261,7 @@ pub const Builder = struct {
     }
     pub fn emitMov(self: *Builder, dst: u16, src: u16) !void {
         if (dst == src) return;
-        if (self.types.isRef(self.slotTy(dst))) return self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.retain_mov, dst, src, 0), 0, 0, 1, false, std.math.maxInt(u32));
+        if (self.types.isRef(self.slotTy(dst))) return self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.retain_mov, dst, src, 0), 0, 0, 1, false);
         self.span_cost += 1;
         const fp = self.slotTy(dst) == ty.F64;
         try self.storeVal(fp, dst, try self.loadVal(fp, src, TMP0));
@@ -327,7 +311,7 @@ pub const Builder = struct {
     pub fn emitFieldGet(self: *Builder, obj: u16, fi: u16, ft: TypeId) !u16 {
         const dst = try self.allocSlot(ft);
         if (self.types.isRef(ft)) {
-            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.field_get, dst, obj, fi), 0, 0, 1, false, std.math.maxInt(u32));
+            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.field_get, dst, obj, fi), 0, 0, 1, false);
             return dst;
         }
         self.span_cost += 1;
@@ -338,7 +322,7 @@ pub const Builder = struct {
     }
     pub fn emitFieldSet(self: *Builder, obj: u16, fi: u16, val: u16) !u16 {
         if (self.types.isRef(self.slotTy(val))) {
-            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.field_set, obj, fi, val), 0, 0, 1, false, std.math.maxInt(u32));
+            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.field_set, obj, fi, val), 0, 0, 1, false);
             return obj;
         }
         self.span_cost += 1;
@@ -352,7 +336,7 @@ pub const Builder = struct {
     }
     pub fn emitTailSelf(self: *Builder, args: []const u16) !void {
         if (self.has_refs) {
-            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.tail_prep, 0, @intCast(args.len), 0), if (args.len > 0) @intFromPtr((try self.arena.dupe(u16, args)).ptr) else 0, 0, 1, false, std.math.maxInt(u32));
+            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.tail_prep, 0, @intCast(args.len), 0), if (args.len > 0) @intFromPtr((try self.arena.dupe(u16, args)).ptr) else 0, 0, 1, false);
         } else {
             var conflict = false;
             for (args, 0..) |ai, i| if (ai != i) for (args[i + 1 ..]) |aj| if (aj == i) {
@@ -375,11 +359,11 @@ pub const Builder = struct {
         const fp = self.slotTy(slot) == ty.F64;
         try self.em.retOk(try self.loadVal(fp, slot, TMP0), fp);
     }
-    pub fn emitRtCall(self: *Builder, fn_ptr: usize, a: u64, b: u64, c: u64, cost: u32, resumable: bool, ret_slot: u32) !void {
+    pub fn emitRtCall(self: *Builder, fn_ptr: usize, a: u64, b: u64, c: u64, cost: u32, resumable: bool) !void {
         try self.flushCost(cost, .yield);
         try self.syncRange(true, self.slots.items.len);
         const ex = try self.em.callRt(fn_ptr, a, b, c);
-        try self.stubs.append(self.alloc, .{ .patch_off = ex, .yp = .{ .off = @intCast(self.em.pos()), .kind = .call, .ret_slot = ret_slot }, .kind = if (resumable) .cont else .exit });
+        try self.stubs.append(self.alloc, .{ .patch_off = ex, .off = @intCast(self.em.pos()), .kind = if (resumable) .cont else .exit });
         try self.syncRange(false, self.slots.items.len);
     }
     pub fn finish(self: *Builder, unit: *CodeUnit, code_buf: *std.ArrayList(u8), pending: *std.ArrayList(CodeUnit.PendingFn), meta: FnMeta) !*Fn {
@@ -392,24 +376,24 @@ pub const Builder = struct {
             try self.em.patch(try self.em.jmp(), self.loop_off);
             break;
         };
-        var ypts: std.ArrayList(YieldPoint) = .empty;
-        try ypts.append(self.arena, .{ .off = 0, .kind = .entry });
+        var ypts: std.ArrayList(u32) = .empty;
+        try ypts.append(self.arena, 0);
         for (self.stubs.items) |st| switch (st.kind) {
             .exit => try self.em.patch(st.patch_off, exit_off),
             .cont => {
-                try ypts.append(self.arena, st.yp);
+                try ypts.append(self.arena, st.off);
                 try self.em.patch(st.patch_off, self.em.pos());
-                try self.em.storeResumeOff(st.yp.off);
+                try self.em.storeResumeOff(st.off);
                 try self.em.epilogue();
             },
             .yield, .loop => {
                 const target: u32 = if (st.kind == .loop) loop_reload else blk: {
                     const r: u32 = @intCast(self.em.pos());
                     try self.syncRange(false, self.slots.items.len);
-                    try self.em.patch(try self.em.jmp(), st.yp.off);
+                    try self.em.patch(try self.em.jmp(), st.off);
                     break :blk r;
                 };
-                try ypts.append(self.arena, .{ .off = target, .kind = .fuel });
+                try ypts.append(self.arena, target);
                 try self.em.patch(st.patch_off, self.em.pos());
                 try self.syncRange(true, self.slots.items.len);
                 try self.em.retYield(target);
