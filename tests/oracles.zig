@@ -289,24 +289,22 @@ test "oracle6: union, match, try, flat if, list, repeat, logic, str, and ELUG v1
         \\[if [and [= [sign 9] 1] [= [sign -3] -1] [= [sign 0] 0] [>= 5 5] [= s "a-b-c"]] 1 0]
     , std_budget)).bits);
 
-    // 6c. try (both [let x opt] and bool guard, plus 1-arg nil shorthand)
+    // 6c. expression-level try (inline & let-bound, bool guard, fallback) + [= opt nil] / [!= opt nil]
     try testing.expectEqual(@as(u64, 15), (try runDone(&rt,
         \\[let parse [lambda [x ?i64 y ?i64]
-        \\  [try [let a x]]
-        \\  [try [let b y]]
+        \\  [let a [try x]]
         \\  [try [> a 0]]
-        \\  [+ a b]
+        \\  [+ a [try y]]
         \\  ?i64]]
         \\[or [parse 10 5] 0]
     , std_budget)).bits);
     try testing.expectEqual(@as(u64, 99), (try runDone(&rt,
         \\[let parse [lambda [x ?i64 y ?i64]
-        \\  [try [let a x]]
+        \\  [let a [try x]]
         \\  [try [> a 0] nil]
-        \\  [try [let b y]]
-        \\  [+ a b]
+        \\  [+ a [try y]]
         \\  ?i64]]
-        \\[or [parse -1 5] 99]
+        \\[if [and [= [parse -1 5] nil] [= nil [parse nil 5]] [!= [parse 1 2] nil]] 99 0]
     , std_budget)).bits);
 
     // 6d. list literal, empty [list T], repeat (2-arg & 3-arg), inferred union elements

@@ -341,10 +341,6 @@ fn compileNodeBody(fb: *FnB, nodes: []const Node, is_root: bool, expected: ?Type
             continue;
         }
         if (nf > 0) return error.InvalidForm;
-        if (cur.kind == .list and cur.items.len > 0 and cur.items[0].kind == .ident and std.mem.eql(u8, cur.items[0].text, "try")) {
-            if (i + 1 >= nodes.len) return error.SyntaxError;
-            return compileTryRest(fb, cur, nodes[i + 1 ..], expected, tail);
-        }
         const is_last = i + 1 == nodes.len;
         last = try compileExpr(fb, cur, if (is_last) expected else null, is_last and tail, "");
     }
@@ -420,6 +416,10 @@ fn compileBinOperands(fb: *FnB, a_n: Node, b_n: Node, exp_a: ?TypeId) CompileErr
             fb.ctx.diag.setType(types, if (a_n.kind == .int) ty.I64 else ty.F64, bt);
             return e;
         }), b };
+    }
+    if (exp_a == null and a_n.kind == .ident and std.mem.eql(u8, a_n.text, "nil")) {
+        const b = try fb.val(b_n, null);
+        return .{ try fb.val(a_n, fb.b.slotTy(b)), b };
     }
     const a = try fb.val(a_n, exp_a);
     const b = try fb.val(b_n, fb.b.slotTy(a));
@@ -532,7 +532,7 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                 .lambda => compileLambda(fb, node, bind_name),
                 .@"if" => compileIf(fb, args, expected, tail),
                 .match => compileMatch(fb, args, expected, tail),
-                .@"try" => error.SyntaxError,
+                .@"try" => compileTry(fb, args),
                 .@"and" => compileLogic(fb, args, expected, true),
                 .@"or" => compileLogic(fb, args, expected, false),
                 .not => blk: {
@@ -888,17 +888,36 @@ fn compileUnionCtor(fb: *FnB, uty: TypeId, items: []const Node) CompileError!Res
     return .{ .s = try fb.emitRt(.opt_wrap, uty, pv, @intCast(tag_idx), uty, 0), .t = uty };
 }
 
-fn compileTryRest(fb: *FnB, try_node: Node, rest: []const Node, expected: ?TypeId, tail: bool) CompileError!Res {
-    const args = try_node.items[1..];
+fn compileTry(fb: *FnB, args: []const Node) CompileError!Res {
+    const types = &fb.ctx.rt.types;
     if (args.len < 1 or args.len > 2) return error.SyntaxError;
-    const cj = try compileCond(fb, args[0]);
+    const is_cmp = args[0].kind == .list and args[0].items.len == 3 and args[0].items[0].kind == .ident and cmp_ops.get(args[0].items[0].text) != null;
+    var br_fail: usize = undefined;
+    var out_s: u16 = NONE;
+    var out_ty: TypeId = ty.BOOL;
+    if (is_cmp) {
+        br_fail = (try compileCond(fb, args[0])).br_off;
+        out_s = try fb.b.allocImm(ty.BOOL, 1);
+    } else {
+        const v = try fb.val(args[0], null);
+        const vt = fb.b.slotTy(v);
+        const is_opt = types.get(vt).kind == .opt;
+        if (!is_opt and vt != ty.BOOL) return error.TypeMismatch;
+        br_fail = try fb.b.emitBrFalse(v);
+        out_ty = if (is_opt) types.get(vt).inner else ty.BOOL;
+        out_s = if (is_opt) try fb.unwrapOpt(v, out_ty) else v;
+    }
     const post_cmp = fb.b.span_cost;
-    var br: Branch = .{ .res_ty = expected, .tail = tail, .total = true };
-    try br.runArm(fb, rest, cj.bind, true, false);
-    try br.endArm(fb, cj.br_off, post_cmp);
-    const fb_n: Node = if (args.len == 2) args[1] else .{ .kind = .ident, .text = "nil", .off = try_node.off, .len = try_node.len };
-    try br.runArm(fb, &.{fb_n}, .{}, false, true);
-    return br.finish(fb);
+    try fb.b.flushCost(0, .yield);
+    const jmp_ok = try fb.b.emitJmp();
+    try fb.b.patchHere(br_fail);
+    fb.b.span_cost = post_cmp;
+    const fb_n: Node = if (args.len == 2) args[1] else .{ .kind = .ident, .text = "nil", .off = args[0].off, .len = args[0].len };
+    const fr = try compileExpr(fb, fb_n, fb.ret_ty, true, "");
+    if (fr.t != ty.NEVER and fr.t != fb.ret_ty) return error.TypeMismatch;
+    try fb.b.patchHere(jmp_ok);
+    fb.b.span_cost = post_cmp;
+    return .{ .s = out_s, .t = out_ty };
 }
 
 fn compileLogic(fb: *FnB, args: []const Node, expected: ?TypeId, comptime is_and: bool) CompileError!Res {

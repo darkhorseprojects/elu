@@ -122,6 +122,10 @@ fn evalBin(types: *const ty.Table, op: emit.Op, t: TypeId, a: u64, b: u64) !u64 
         if (ha.length != hb.length or ha.length >= d.fields.len) return 0;
         return evalBin(types, .eq, d.fields[ha.length].ty, Pool.slots(a)[0], Pool.slots(b)[0]);
     }
+    if (op == .eq and d.kind == .opt) {
+        if (a == 0 or b == 0) return @intFromBool(a == b);
+        return evalBin(types, .eq, d.inner, if (types.isBoxedOpt(t)) Pool.slots(a)[0] else a, if (types.isBoxedOpt(t)) Pool.slots(b)[0] else b);
+    }
     if (op == .eq) return @intFromBool(a == b);
     if (d.kind != .int) return error.TypeMismatch;
     if (op == .lt or op == .le) {
