@@ -161,6 +161,7 @@ fn hOp(comptime k: HostOp) elu.HostFn {
                     try m.chargeFuel(1 + hc.argv.len);
                     const nt = try m.rt.types.internNode(ty.TEXT);
                     const ptr = @intFromPtr(try m.allocObj(nt, @intCast(hc.argv.len), hc.argv.len * 8));
+                    errdefer m.activePool().release(&m.rt.types, ptr);
                     for (hc.argv, 0..) |arg, i| Pool.slots(ptr)[i] = try m.allocBytes(ty.TEXT, arg);
                     break :blk .{ .ty = nt, .bits = ptr };
                 },
@@ -233,7 +234,7 @@ fn resolveSource(p: *anyopaque, caller_origin: []const u8, space: []const u8, na
     }
     const hc: *HostCtx = @ptrCast(@alignCast(p));
     if ((grants & hc.fs_read_bit) == 0) return null;
-    if (std.mem.eql(u8, space, "pkg")) return pkg.resolvePkg(hc.rt orelse return null, hc, caller_origin, name, alloc);
+    if (std.mem.eql(u8, space, "pkg")) return if (grants == elu.ALL_GRANTS) pkg.resolvePkg(hc.rt orelse return null, hc, caller_origin, name, alloc) else null;
     if (!std.mem.eql(u8, space, "file")) return null;
     const cwd = std.Io.Dir.cwd();
     const base_dir: ?[]const u8 = if (caller_origin.len > 0 and caller_origin[0] != '<') std.fs.path.dirname(caller_origin) else null;

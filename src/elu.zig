@@ -103,7 +103,7 @@ pub const Diag = struct {
     }
 };
 
-pub const MetaMark = struct { types: usize, syms: usize };
+pub const MetaMark = struct { types: usize, syms: usize, gen: u64 };
 pub const Value = extern struct { ty: TypeId, bits: u64 = 0 };
 pub const HostFn = *const fn (*anyopaque, *Machine, []const Value) anyerror!Value;
 pub const HostEntry = struct { name: []const u8, sig: TypeId, func: HostFn, ctx: *anyopaque };
@@ -115,7 +115,7 @@ pub const CompileOpts = compile_mod.CompileOpts;
 pub const Runtime = struct {
     gpa: std.mem.Allocator,
     types: ty.Table,
-    syms: std.ArrayList([]const u8) = .empty,
+    syms: std.ArrayList([:0]const u8) = .empty,
     sym_map: std.StringHashMapUnmanaged(u32) = .empty,
     hosts: std.ArrayList(HostEntry) = .empty,
     cleanups: std.ArrayList(Cleanup) = .empty,
@@ -125,6 +125,7 @@ pub const Runtime = struct {
     code_bytes: std.atomic.Value(usize) = .init(0),
     active_workers: std.atomic.Value(u32) = .init(0),
     max_workers: u32 = 8,
+    meta_gen: std.atomic.Value(u64) = .init(0),
 
     pub fn init(gpa: std.mem.Allocator) !Runtime {
         return .{ .gpa = gpa, .types = try ty.Table.init(gpa) };
@@ -144,12 +145,15 @@ pub const Runtime = struct {
     pub fn unlockMeta(self: *Runtime) void {
         self.types.unlock();
     }
-    pub fn mark(self: *const Runtime) MetaMark {
-        return .{ .types = self.types.count(), .syms = self.syms.items.len };
+    pub fn mark(self: *Runtime) MetaMark {
+        self.lockMeta();
+        defer self.unlockMeta();
+        return .{ .types = self.types.count(), .syms = self.syms.items.len, .gen = self.meta_gen.load(.acquire) };
     }
     pub fn rollbackLocked(self: *Runtime, mk: MetaMark) void {
         self.lockMeta();
         defer self.unlockMeta();
+        if (self.meta_gen.load(.acquire) != mk.gen) return;
         self.types.rollback(mk.types);
         while (self.syms.items.len > mk.syms) {
             const s = self.syms.pop().?;
@@ -162,14 +166,14 @@ pub const Runtime = struct {
         defer self.unlockMeta();
         if (self.sym_map.get(name)) |id| return id;
         if (self.syms.items.len >= 65536) return error.OutOfMemory;
-        const dup = try self.gpa.dupe(u8, name);
+        const dup = try self.gpa.dupeSentinel(u8, name, 0);
         errdefer self.gpa.free(dup);
         const id: u32 = @intCast(self.syms.items.len);
         try self.syms.append(self.gpa, dup);
         try self.sym_map.put(self.gpa, dup, id);
         return id;
     }
-    pub fn sym(self: *const Runtime, id: u32) []const u8 {
+    pub fn sym(self: *const Runtime, id: u32) [:0]const u8 {
         return self.syms.items[id];
     }
     pub fn symCount(self: *const Runtime) usize {

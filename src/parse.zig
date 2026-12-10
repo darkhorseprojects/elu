@@ -27,6 +27,11 @@ pub const Parser = struct {
     err_off: u32 = 0,
     err_len: u16 = 1,
 
+    fn syntaxErr(self: *Parser, off: usize) CompileError {
+        self.err_off = @intCast(off);
+        self.err_len = 1;
+        return error.SyntaxError;
+    }
     fn skipWs(self: *Parser) void {
         while (self.pos < self.src.len) {
             const c = self.src[self.pos];
@@ -39,15 +44,9 @@ pub const Parser = struct {
         var out: std.ArrayList(Node) = .empty;
         while (true) {
             self.skipWs();
-            if (self.pos >= self.src.len) {
-                self.err_off = @intCast(self.src.len);
-                self.err_len = 1;
-                return if (until_close) error.SyntaxError else out.items;
-            }
+            if (self.pos >= self.src.len) return if (until_close) self.syntaxErr(self.src.len) else out.items;
             if (self.src[self.pos] == ']') {
-                self.err_off = @intCast(self.pos);
-                self.err_len = 1;
-                if (!until_close) return error.SyntaxError;
+                if (!until_close) return self.syntaxErr(self.pos);
                 self.pos += 1;
                 return out.items;
             }
@@ -58,10 +57,7 @@ pub const Parser = struct {
         const s = self.pos;
         const c = self.src[s];
         if (c == '[') {
-            if (self.depth >= MAX_COMPILE_DEPTH) {
-                self.err_off = @intCast(s);
-                return error.SyntaxError;
-            }
+            if (self.depth >= MAX_COMPILE_DEPTH) return self.syntaxErr(s);
             self.pos += 1;
             self.depth += 1;
             const items = try self.parseList(true);
@@ -73,7 +69,8 @@ pub const Parser = struct {
             while (self.pos < self.src.len and self.src[self.pos] != '"') : (self.pos += 1) if (self.src[self.pos] == '\\' and self.pos + 1 < self.src.len) {
                 self.pos += 1;
             };
-            if (self.pos < self.src.len) self.pos += 1;
+            if (self.pos >= self.src.len) return self.syntaxErr(s);
+            self.pos += 1;
             return .{ .kind = .str, .text = self.src[s..self.pos], .off = @intCast(s), .len = @intCast(@min(self.pos - s, 160)) };
         }
         if (c == '`') {
@@ -87,6 +84,7 @@ pub const Parser = struct {
                     break;
                 }
             }
+            if (run != nq) return self.syntaxErr(s);
             return .{ .kind = .raw, .text = self.src[s..self.pos], .off = @intCast(s), .len = @intCast(@min(self.pos - s, 160)) };
         }
         while (self.pos < self.src.len and std.mem.indexOfScalar(u8, " \t\r\n[]#\"`", self.src[self.pos]) == null) self.pos += 1;
@@ -103,12 +101,10 @@ pub fn readTextLit(alloc: std.mem.Allocator, n: Node) CompileError![]const u8 {
     if (n.kind == .raw) {
         var nq: usize = 0;
         while (nq < n.text.len and n.text[nq] == '`') : (nq += 1) {}
-        if (nq == 0 or n.text.len < nq * 2) return error.SyntaxError;
-        for (n.text[n.text.len - nq ..]) |ch| if (ch != '`') return error.SyntaxError;
         const inner = std.mem.trim(u8, n.text[nq .. n.text.len - nq], " \t\r\n");
         return if (std.unicode.utf8ValidateSlice(inner)) try alloc.dupe(u8, inner) else error.InvalidUtf8;
     }
-    if (n.kind != .str or n.text.len < 2 or n.text[0] != '"' or n.text[n.text.len - 1] != '"') return error.SyntaxError;
+    if (n.kind != .str) return error.SyntaxError;
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 1;
     while (i + 1 < n.text.len) : (i += 1) {

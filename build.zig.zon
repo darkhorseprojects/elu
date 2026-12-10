@@ -12,6 +12,7 @@
         "include",
         "LICENSE",
         "README.md",
+        "SAFETY.md",
         "SPEC.md",
         "src",
         "std",

@@ -104,7 +104,7 @@ fn ensureFetched(hc: *const host.HostCtx, alloc: std.mem.Allocator, git_url: []c
     try cwd.createDirPath(hc.io, tmp);
     errdefer cwd.deleteTree(hc.io, tmp) catch {};
     try runCmd(hc.io, &.{ "git", "init", "-q" }, tmp);
-    try runCmd(hc.io, &.{ "git", "remote", "add", "origin", git_url }, tmp);
+    try runCmd(hc.io, &.{ "git", "remote", "add", "--", "origin", git_url }, tmp);
     runCmd(hc.io, &.{ "git", "fetch", "-q", "--depth", "1", "origin", rev }, tmp) catch try runCmd(hc.io, &.{ "git", "fetch", "-q", "origin" }, tmp);
     try runCmd(hc.io, &.{ "git", "checkout", "-q", rev }, tmp);
     std.Io.Dir.rename(cwd, tmp, cwd, dst, hc.io) catch {
@@ -160,7 +160,8 @@ pub fn resolvePkg(rt: *elu.Runtime, hc: *host.HostCtx, caller_origin: []const u8
             } else false;
             if (!loaded) {
                 c_api.loadExtension(rt, canon) catch return null;
-                hc.loaded_exts.append(hc.gpa, hc.gpa.dupe(u8, canon) catch return null) catch return null;
+                hc.loaded_exts.ensureUnusedCapacity(hc.gpa, 1) catch return null;
+                hc.loaded_exts.appendAssumeCapacity(hc.gpa.dupe(u8, canon) catch return null);
             }
         }
     } else |_| {}
@@ -216,7 +217,7 @@ pub fn cmdAdd(rt: *elu.Runtime, hc: *host.HostCtx, alloc: std.mem.Allocator, arg
     const rev_opt: ?[]const u8 = if (!explicit_path and args.len >= 4 and std.mem.eql(u8, args[2], "--rev")) args[3] else null;
     const is_git = !explicit_path and (rev_opt != null or std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://") or std.mem.startsWith(u8, target, "git@") or std.mem.startsWith(u8, target, "ssh://") or std.mem.startsWith(u8, target, "file://") or std.mem.endsWith(u8, target, ".git"));
     const rev: ?[]const u8 = if (!is_git) null else (rev_opt orelse blk: {
-        const res = try std.process.run(alloc, hc.io, .{ .argv = &.{ "git", "ls-remote", target, "HEAD" } });
+        const res = try std.process.run(alloc, hc.io, .{ .argv = &.{ "git", "ls-remote", "--", target, "HEAD" } });
         switch (res.term) {
             .exited => |c| if (c != 0) return error.CommandFailed,
             else => return error.CommandFailed,

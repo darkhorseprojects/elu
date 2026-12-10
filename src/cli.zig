@@ -136,6 +136,7 @@ pub const ReplSession = struct {
         return .{ .rt = rt, .gpa = gpa, .m = try elu.Machine.init(rt, .{}, std.math.maxInt(u64)) };
     }
     pub fn deinit(self: *ReplSession) void {
+        if (self.env_ptr != 0) self.m.activePool().release(&self.rt.types, self.env_ptr);
         for (self.fields.items) |f| self.gpa.free(f.name);
         self.fields.deinit(self.gpa);
         self.type_defs.deinit(self.gpa);
@@ -165,28 +166,27 @@ pub const ReplSession = struct {
             return;
         }
         if (is_type) return self.type_defs.print(self.gpa, "\n{s}", .{trimmed});
-        const val_bits = res.done.bits;
         const idx = for (self.fields.items, 0..) |fld, i| {
             if (std.mem.eql(u8, fld.name, bind_name)) break i;
         } else null;
-        if (idx) |i| if (self.fields.items[i].ty == res.done.ty) {
-            Pool.slots(self.env_ptr)[i] = val_bits;
-            return;
-        };
         const n = self.fields.items.len + @as(usize, if (idx == null) 1 else 0);
         if (idx == null) try self.fields.ensureUnusedCapacity(self.gpa, 1);
         const new_name: ?[]u8 = if (idx == null) try self.gpa.dupe(u8, bind_name) else null;
         errdefer if (new_name) |nm| self.gpa.free(nm);
         const tmp_fields = try self.gpa.alloc(ty.Field, n);
         defer self.gpa.free(tmp_fields);
-        @memcpy(tmp_fields[0..self.fields.items.len], self.fields.items);
-        if (idx) |i| tmp_fields[i].ty = res.done.ty else tmp_fields[n - 1] = .{ .name = new_name.?, .ty = res.done.ty };
+        const tmp_vals = try self.gpa.alloc(elu.Value, n);
+        defer self.gpa.free(tmp_vals);
+        for (self.fields.items, 0..) |fld, i| {
+            tmp_fields[i] = fld;
+            tmp_vals[i] = .{ .ty = fld.ty, .bits = Pool.slots(self.env_ptr)[i] };
+        }
+        const ti = idx orelse (n - 1);
+        tmp_fields[ti] = .{ .name = if (idx) |i| self.fields.items[i].name else new_name.?, .ty = res.done.ty };
+        tmp_vals[ti] = res.done;
         const nty = try self.rt.types.intern(.node, tmp_fields, ty.UNIT);
-        const np = @intFromPtr(try self.m.allocObj(nty, @intCast(n), n * 8));
-        if (self.env_ptr != 0) for (0..@min(n, Pool.hdr(self.env_ptr).length)) |i| {
-            Pool.slots(np)[i] = Pool.slots(self.env_ptr)[i];
-        };
-        Pool.slots(np)[idx orelse (n - 1)] = val_bits;
+        const np = try self.m.allocSlots(nty, tmp_vals);
+        if (self.env_ptr != 0) self.m.activePool().release(&self.rt.types, self.env_ptr);
         if (idx) |i| self.fields.items[i].ty = res.done.ty else self.fields.appendAssumeCapacity(.{ .name = new_name.?, .ty = res.done.ty });
         self.env_ptr = np;
         self.env_ty = nty;

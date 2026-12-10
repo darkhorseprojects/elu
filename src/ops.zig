@@ -58,16 +58,30 @@ fn writeElem(pay: [*]u8, bits: u32, idx: usize, val: u64) void {
         else => std.mem.writeInt(u64, pay[idx * 8 ..][0..8], val, .little),
     }
 }
-fn cloneVal(m: *Machine, t: TypeId, bits: u64) anyerror!u64 {
+fn writeRef(m: *Machine, obj: u64, old: u64, nv: u64) !void {
+    if (Pool.containsPtr(&m.rt.types, nv, obj)) return error.InvalidReference;
+    Pool.retain(nv);
+    if (old != 0) m.activePool().release(&m.rt.types, old);
+}
+fn cloneVal(m: *Machine, t: TypeId, bits: u64, depth: usize) anyerror!u64 {
+    if (depth > 64) return error.StackOverflow;
     const types = &m.rt.types;
     if (!types.isRef(t) or bits == 0 or elu.hostId(bits) != null) return bits;
     const h = Pool.hdr(bits);
     const pl = types.payloadLen(h.ty, h.length);
     const nh = try m.allocObj(h.ty, h.length, pl);
     if (pl > 0) @memcpy(Pool.payload(nh)[0..pl], Pool.payload(h)[0..pl]);
-    try types.forEachSlot(.ref, h.ty, h.length, Pool.payload(nh), m, struct {
-        fn f(cm: *Machine, slot: *u64, st: TypeId) !void {
-            slot.* = try cloneVal(cm, st, slot.*);
+    types.forEachSlot(.ref, h.ty, h.length, Pool.payload(nh), {}, struct {
+        fn f(_: void, sl: *u64, _: TypeId) !void {
+            Pool.retain(sl.*);
+        }
+    }.f) catch unreachable;
+    errdefer m.activePool().release(types, @intFromPtr(nh));
+    try types.forEachSlot(.ref, h.ty, h.length, Pool.payload(nh), .{ m, depth + 1 }, struct {
+        fn f(cx: struct { *Machine, usize }, sl: *u64, st: TypeId) !void {
+            const old = sl.*;
+            sl.* = try cloneVal(cx[0], st, old, cx[1]);
+            cx[0].activePool().release(&cx[0].rt.types, old);
         }
     }.f);
     return @intFromPtr(nh);
@@ -186,10 +200,8 @@ fn runParTask(parent: *Machine, callee: u64, args: []const Value, fuel: u64, out
     defer {
         out.fuel_left = wm.fuel;
         out.fuel_used = wm.fuel_used;
-        wm.unwindFrames();
-        wm.frames.deinit(wm.allocator());
-        wm.slots.deinit(wm.allocator());
-        wm.yield_args.deinit(wm.allocator());
+        wm.state = .ready;
+        wm.deinit();
     }
     const ch = Pool.hdr(callee);
     const lc: u64 = if (ch.length == 0) blk: {
@@ -212,8 +224,11 @@ fn runParTask(parent: *Machine, callee: u64, args: []const Value, fuel: u64, out
         else => out.fail_reason = "fuel exhausted",
     }
 }
-fn disjointGroup(fns: []const *const Fn, arg_vals: []const []const Value) bool {
-    for (0..fns.len) |i| if (fns[i].mut_mask != 0) for (arg_vals[i], 0..) |ai, pi| if (pi < 32 and (fns[i].mut_mask & (@as(u32, 1) << @intCast(pi))) != 0) for (0..fns.len) |j| if (j != i) for (arg_vals[j]) |aj| if (aj.bits == ai.bits and ai.bits != 0) return false;
+fn disjointGroup(types: *const ty.Table, callees: []const u64, fns: []const *const Fn, arg_vals: []const []const Value) bool {
+    for (0..fns.len) |i| if (fns[i].mut_mask != 0) for (arg_vals[i], 0..) |ai, pi| if (pi < 32 and (fns[i].mut_mask & (@as(u32, 1) << @intCast(pi))) != 0 and ai.bits != 0) for (0..fns.len) |j| if (j != i) {
+        if (Pool.containsPtr(types, callees[j], ai.bits)) return false;
+        for (arg_vals[j]) |aj| if (Pool.containsPtr(types, aj.bits, ai.bits)) return false;
+    };
     return true;
 }
 fn parSkip(s: []u64, dst: u16) u32 {
@@ -240,7 +255,7 @@ fn execParGroup(m: *Machine, dst: u16, spec: *const ParGroupSpec) !u32 {
         for (spec.arg_lists[i], 0..) |idx, j| arg_buf[i][j] = .{ .ty = fr.func.slots[idx], .bits = s[idx] };
         arg_slices[i] = arg_buf[i][0..spec.arg_lists[i].len];
     }
-    if (!disjointGroup(fns[0..k], arg_slices[0..k]) or m.rt.active_workers.load(.acquire) >= m.rt.max_workers) return parSkip(s, dst);
+    if (!disjointGroup(&m.rt.types, callees[0..k], fns[0..k], arg_slices[0..k]) or m.rt.active_workers.load(.acquire) >= m.rt.max_workers) return parSkip(s, dst);
     const slice = m.fuel / k;
     m.fuel -= slice * k;
     var res: [8]ParTaskRes = @splat(.{});
@@ -262,7 +277,9 @@ fn execParGroup(m: *Machine, dst: u16, spec: *const ParGroupSpec) !u32 {
     for (0..k) |i| {
         m.fuel += res[i].fuel_left;
         m.fuel_used += res[i].fuel_used;
+        if (m.cur_slice) |sl| sl.quantum_left -|= res[i].fuel_used;
     }
+    if (m.cur_slice) |sl| sl.sync(m.fuel);
     for (0..k) |i| if (res[i].fail_reason) |r| {
         for (0..k) |j| if (res[j].fail_reason == null and m.rt.types.isRef(res[j].val.ty)) m.activePool().release(&m.rt.types, res[j].val.bits);
         _ = m.fail(r);
@@ -297,8 +314,7 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
     switch (tag) {
         .field_set => {
             const ps = &Pool.slots(s[dst])[a];
-            Pool.retain(s[x]);
-            if (ps.* != 0) m.activePool().release(types, ps.*);
+            try writeRef(m, s[dst], ps.*, s[x]);
             ps.* = s[x];
             return 0;
         },
@@ -377,7 +393,7 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
             break :blk @intFromPtr(h);
         },
         .cast => if (x != 0) ty.normScalar(types.get(@intCast(b)), s[a]) else try evalCast(m, fr.func.slots[a], @intCast(b), s[a]),
-        .clone => try cloneVal(m, fr.func.slots[a], s[a]),
+        .clone => try cloneVal(m, fr.func.slots[a], s[a], 0),
         .opt_wrap => blk: {
             const h = try m.allocObj(@intCast(b), 1, 8);
             if (types.isRef(fr.func.slots[a])) Pool.retain(s[a]);
@@ -385,13 +401,14 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
             break :blk @intFromPtr(h);
         },
         .node_dyn => blk: {
+            if (s[a] > std.math.maxInt(u32)) return error.MemoryExhausted;
             const count: u32 = @intCast(s[a]);
             const dt: TypeId = @intCast(b);
             const et = types.get(dt).inner;
             const bw = types.bitWidth(et);
+            if (s[x] != 0) try m.chargeFuel(1 + count / 16);
             const h = try m.allocObj(dt, count, (@as(usize, count) * bw + 7) / 8);
             if (s[x] != 0) {
-                try m.chargeFuel(1 + count / 16);
                 const is_ref = types.isRef(et);
                 for (0..count) |i| {
                     if (is_ref) Pool.retain(s[x]);
@@ -428,13 +445,8 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
             if (idx >= h.length) return error.OutOfBounds;
             const et = types.get(h.ty).inner;
             const nv = s[x];
-            if (et == ty.ANY and Pool.containsPtr(types, nv, obj)) return error.InvalidReference;
             const bw = types.bitWidth(et);
-            if (types.isRef(et)) {
-                Pool.retain(nv);
-                const old = readElem(Pool.payload(h), bw, @intCast(idx));
-                if (old != 0) m.activePool().release(types, old);
-            }
+            if (types.isRef(et)) try writeRef(m, obj, readElem(Pool.payload(h), bw, @intCast(idx)), nv);
             writeElem(Pool.payload(h), bw, @intCast(idx), nv);
             Pool.retain(obj);
             break :blk obj;
@@ -463,12 +475,7 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
             } else for (0..@intCast(n)) |k| {
                 const i = if (dst_o == src_o and doff > soff) @as(usize, @intCast(n)) - 1 - k else k;
                 const v = readElem(sp, bw, @intCast(soff + i));
-                if (et == ty.ANY and Pool.containsPtr(types, v, dst_o)) return error.InvalidReference;
-                if (is_ref) {
-                    Pool.retain(v);
-                    const old = readElem(dp, bw, @intCast(doff + i));
-                    if (old != 0) m.activePool().release(types, old);
-                }
+                if (is_ref) try writeRef(m, dst_o, readElem(dp, bw, @intCast(doff + i)), v);
                 writeElem(dp, bw, @intCast(doff + i), v);
             }
             Pool.retain(dst_o);
@@ -516,6 +523,7 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
             if (m.settleSlice()) return error.FuelExhausted;
             const st = try ch.advance(@min(s[x], m.quantumLeft()), null);
             var sv: u64 = 0;
+            errdefer if (sv != 0) m.activePool().release(types, sv);
             const sname: []const u8 = switch (st) {
                 .ready => "ready",
                 .yield => "yield",
@@ -534,8 +542,9 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
                 },
             };
             if (sv == 0) sv = try evalCast(m, ty.UNIT, ty.ANY, 0);
+            const sym = try m.rt.internSymbol(sname);
             const nh = try m.allocObj(@intCast(b), 2, 16);
-            Pool.slots(@intFromPtr(nh))[0] = try m.rt.internSymbol(sname);
+            Pool.slots(@intFromPtr(nh))[0] = sym;
             Pool.slots(@intFromPtr(nh))[1] = sv;
             break :blk @intFromPtr(nh);
         },

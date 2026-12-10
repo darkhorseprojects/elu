@@ -113,12 +113,7 @@ fn readTypes(rt: *elu.Runtime, alloc: std.mem.Allocator, rd: *Reader, ntypes: u3
             fs[fi] = .{ .name = fnm, .ty = tmap[ft_i] };
         }
         tmap[i] = switch (kind) {
-            .unit => ty.UNIT,
-            .bool => ty.BOOL,
-            .symbol => ty.SYMBOL,
-            .text => ty.TEXT,
-            .never => ty.NEVER,
-            .any => ty.ANY,
+            .unit, .bool, .symbol, .text, .never, .any => @backingInt(kind),
             .int => try rt.types.internInt(tw.signed, tw.bits),
             .float => if (tw.bits == 32) ty.F32 else if (tw.bits == 64) ty.F64 else return error.MalformedGraph,
             .opt => try rt.types.internOpt(inner),
@@ -213,11 +208,11 @@ const Encoder = struct {
         errdefer self.alloc.free(pay);
         if (pl > 0) @memcpy(pay, Pool.payload(h)[0..pl]);
         if (d.kind == .any) self.recs.items[id - 1].length = try self.addType(h.length, 0);
+        try self.types.forEachSlot(.all, h.ty, h.length, pay.ptr, EncCb{ .e = self, .depth = depth }, encSlotCb);
         if (d.kind == .fn_type) {
             const fp: *const emit.Fn = @ptrFromInt(std.mem.readInt(u64, pay[0..8], .little));
             std.mem.writeInt(u64, pay[0..8], (@as(u64, try self.addUnit(fp.unit)) << 32) | try fnIndex(fp), .little);
-            for (fp.captures, 0..) |ct, i| std.mem.writeInt(u64, pay[(1 + i) * 8 ..][0..8], try self.encodeVal(ct, std.mem.readInt(u64, pay[(1 + i) * 8 ..][0..8], .little), depth + 1), .little);
-        } else try self.types.forEachSlot(.all, h.ty, h.length, pay.ptr, EncCb{ .e = self, .depth = depth }, encSlotCb);
+        }
         self.recs.items[id - 1].pay = pay;
         return id;
     }
@@ -290,20 +285,15 @@ fn viewMachineDepth(alloc: std.mem.Allocator, ch: *const Machine, opts: ViewOpts
     }
     var hw: Writer = .{ .alloc = alloc };
     defer hw.deinit();
-    for (ch.handles.items) |sl| switch (sl.kind) {
-        .empty => {
-            try hw.val(@as(u8, 0));
-            try hw.val(sl.gen);
-        },
-        .host => return error.UnserializableValue,
-        .child => |sub| {
-            const sb = try viewMachineDepth(alloc, sub, .{ .fuel_limit = enc.work_left, .payer = opts.payer }, depth + 1);
+    for (ch.handles.items) |sl| {
+        try hw.val(@as(u8, if (sl.kind == .empty) 0 else if (sl.kind == .child) 1 else return error.UnserializableValue));
+        try hw.val(sl.gen);
+        if (sl.kind == .child) {
+            const sb = try viewMachineDepth(alloc, sl.kind.child, .{ .fuel_limit = enc.work_left, .payer = opts.payer }, depth + 1);
             defer alloc.free(sb);
-            try hw.val(@as(u8, 1));
-            try hw.val(sl.gen);
             try hw.slice(sb);
-        },
-    };
+        }
+    }
     var w: Writer = .{ .alloc = alloc };
     errdefer w.deinit();
     try enc.writeCommon(&w, .{ .magic = MAGIC.*, .ver = VERSION, .kind = 1, .ntypes = @intCast(enc.tmap.count()), .nsyms = @intCast(enc.smap.count()), .nunits = @intCast(enc.umap.count()), .nrecs = @intCast(enc.recs.items.len), .nframes = @intCast(frecs.items.len), .nslots = @intCast(eslots.items.len), .rty_or_handles = @intCast(ch.handles.items.len), .fuel_left = ch.fuel, .bytes_limit = ch.allowance.bytes });
@@ -327,8 +317,7 @@ const DecState = struct {
         alloc.free(self.ptrs);
     }
 };
-fn decodeCommon(m: *Machine, alloc: std.mem.Allocator, rd: *Reader, exp_kind: ?u8) !DecState {
-    const hdr = try readHdr(rd, exp_kind);
+fn decodeCommon(m: *Machine, alloc: std.mem.Allocator, rd: *Reader, hdr: Hdr) !DecState {
     try m.chargeFuel(1 + hdr.ntypes + hdr.nsyms + hdr.nrecs);
     const tmap = try readTypes(m.rt, alloc, rd, hdr.ntypes);
     errdefer alloc.free(tmap);
@@ -360,8 +349,6 @@ fn decodeCommon(m: *Machine, alloc: std.mem.Allocator, rd: *Reader, exp_kind: ?u
         for (ptrs) |p| if (p != 0) m.activePool().freeRaw(p);
         alloc.free(ptrs);
     }
-    const rmeta = try alloc.alloc([2]u32, hdr.nrecs);
-    defer alloc.free(rmeta);
     const types = &m.rt.types;
     for (0..hdr.nrecs) |i| {
         const ti = try rd.val(u32);
@@ -370,7 +357,7 @@ fn decodeCommon(m: *Machine, alloc: std.mem.Allocator, rd: *Reader, exp_kind: ?u
         if (ti >= tmap.len) return error.MalformedGraph;
         const oty = tmap[ti];
         const od = types.get(oty);
-        if ((types.isRecord(oty) and len != od.fields.len) or (od.kind == .any and len >= tmap.len)) return error.MalformedGraph;
+        if (!types.isRef(oty) or (od.kind == .opt and (!types.isBoxedOpt(oty) or len != 1)) or (types.isRecord(oty) and len != od.fields.len) or (od.kind == .any and (len >= tmap.len or tmap[len] == ty.NEVER))) return error.MalformedGraph;
         const real_len: u32 = if (od.kind == .any) tmap[len] else len;
         if (pay.len != types.payloadLen(oty, real_len) or (oty == ty.TEXT and !std.unicode.utf8ValidateSlice(pay))) return error.MalformedGraph;
         if (types.isVec(oty) and od.inner == ty.BOOL and pay.len > 0) {
@@ -378,34 +365,42 @@ fn decodeCommon(m: *Machine, alloc: std.mem.Allocator, rd: *Reader, exp_kind: ?u
             if (rem != 0 and (pay[pay.len - 1] >> rem) != 0) return error.MalformedGraph;
         }
         const h = try m.allocObj(oty, real_len, pay.len);
-        if (pay.len > 0) @memcpy(Pool.payload(h)[0..pay.len], pay);
         ptrs[i] = @intFromPtr(h);
-        rmeta[i] = .{ oty, real_len };
-    }
-    const DecCb = struct { types: *const ty.Table, ptrs: []const u64, smap: []const u32 };
-    const decSlotCb = struct {
-        fn f(cx: DecCb, slot: *u64, st: TypeId) !void {
-            try decodeVal(cx.types, cx.ptrs, cx.smap, slot, st, false);
-        }
-    }.f;
-    for (0..hdr.nrecs) |i| {
-        const oty = rmeta[i][0];
-        const pay = Pool.payload(Pool.hdr(ptrs[i]));
-        if (types.get(oty).kind == .fn_type) {
-            const pf = std.mem.readInt(u64, pay[0..8], .little);
+        const dst = Pool.payload(h);
+        if (pay.len > 0) @memcpy(dst[0..pay.len], pay);
+        if (od.kind == .fn_type) {
+            const pf = std.mem.readInt(u64, dst[0..8], .little);
             const ui: usize = @intCast(pf >> 32);
             const fi: usize = @intCast(pf & 0xffffffff);
             if (ui >= units.len or fi >= units[ui].fns.len) return error.MalformedGraph;
             const fp = units[ui].fns[fi];
-            if (fp.sig != oty or fp.captures.len != rmeta[i][1]) return error.MalformedGraph;
-            std.mem.writeInt(u64, pay[0..8], @intFromPtr(fp), .little);
-            for (fp.captures, 0..) |ct, ci| {
-                var v = std.mem.readInt(u64, pay[(1 + ci) * 8 ..][0..8], .little);
-                try decodeVal(types, ptrs, smap, &v, ct, false);
-                std.mem.writeInt(u64, pay[(1 + ci) * 8 ..][0..8], v, .little);
-            }
-        } else try types.forEachSlot(.all, oty, rmeta[i][1], pay, DecCb{ .types = types, .ptrs = ptrs, .smap = smap }, decSlotCb);
+            if (fp.sig != oty or fp.captures.len != real_len) return error.MalformedGraph;
+            std.mem.writeInt(u64, dst[0..8], @intFromPtr(fp), .little);
+        }
     }
+    const col = try alloc.alloc(u2, hdr.nrecs);
+    defer alloc.free(col);
+    @memset(col, 0);
+    const Dec = struct {
+        t: *const ty.Table,
+        ps: []const u64,
+        sm: []const u32,
+        c: []u2,
+        fn cb(cx: struct { @This(), usize }, sl: *u64, st: TypeId) !void {
+            const raw = sl.*;
+            try decodeVal(cx[0].t, cx[0].ps, cx[0].sm, sl, st, false);
+            if (cx[0].t.isRef(st) and raw != 0) try cx[0].go(@intCast(raw - 1), cx[1]);
+        }
+        fn go(s: @This(), i: u32, d: usize) anyerror!void {
+            if (d > MAX_DEPTH or s.c[i] == 1) return error.MalformedGraph;
+            if (s.c[i] == 2) return;
+            s.c[i] = 1;
+            const h = Pool.hdr(s.ps[i]);
+            try s.t.forEachSlot(.all, h.ty, h.length, Pool.payload(h), .{ s, d + 1 }, cb);
+            s.c[i] = 2;
+        }
+    };
+    for (0..hdr.nrecs) |i| try (Dec{ .t = types, .ps = ptrs, .sm = smap, .c = col }).go(@intCast(i), 0);
     return .{ .hdr = hdr, .tmap = tmap, .smap = smap, .units = units, .ptrs = ptrs };
 }
 
@@ -415,18 +410,21 @@ pub fn restore(m: *Machine, bytes: []const u8) !elu.Value {
 pub fn restoreKind(m: *Machine, bytes: []const u8, exp_kind: ?u8) !elu.Value {
     var tx = m.beginMetaTx();
     defer tx.rollback();
-    const alloc = m.allocator();
     var rd: Reader = .{ .bytes = bytes };
-    var dec = try decodeCommon(m, alloc, &rd, exp_kind);
-    defer dec.deinit(m, alloc);
-    try tx.charge();
-    if (dec.hdr.kind == 1) {
-        const ch = try restoreMachineDepth(m.rt, bytes, .{ .fuel = dec.hdr.fuel_left, .bytes = dec.hdr.bytes_limit }, 0);
+    const hdr = try readHdr(&rd, exp_kind);
+    if (hdr.kind == 1) {
+        if (m.settleSlice()) return error.FuelExhausted;
+        const start: elu.Allowance = .{ .fuel = m.fuel, .bytes = m.allowance.bytes -| m.memUsed() };
+        var bgt = start;
+        const ch = try restoreMachineDepth(m.rt, bytes, &bgt, 0, true);
         errdefer ch.close();
-        const cid = try m.attach(ch, dec.hdr.fuel_left, dec.hdr.bytes_limit);
+        const cid = try m.attach(ch, start.fuel - bgt.fuel, start.bytes - bgt.bytes);
         try tx.commit();
         return .{ .ty = ty.HANDLE, .bits = cid };
     }
+    const alloc = m.allocator();
+    var dec = try decodeCommon(m, alloc, &rd, hdr);
+    defer dec.deinit(m, alloc);
     if (rd.pos != bytes.len or dec.hdr.rty_or_handles >= dec.tmap.len) return error.MalformedGraph;
     const rty = dec.tmap[dec.hdr.rty_or_handles];
     var rval = dec.hdr.rval;
@@ -435,44 +433,57 @@ pub fn restoreKind(m: *Machine, bytes: []const u8, exp_kind: ?u8) !elu.Value {
     return .{ .ty = rty, .bits = rval };
 }
 pub fn restoreMachine(rt: *elu.Runtime, bytes: []const u8, allowance: elu.Allowance) !*Machine {
-    return restoreMachineDepth(rt, bytes, allowance, 0);
+    var bgt = allowance;
+    return restoreMachineDepth(rt, bytes, &bgt, 0, false);
 }
-fn restoreMachineDepth(rt: *elu.Runtime, bytes: []const u8, allowance: elu.Allowance, depth: usize) anyerror!*Machine {
+fn restoreMachineDepth(rt: *elu.Runtime, bytes: []const u8, budget: *elu.Allowance, depth: usize, strict: bool) anyerror!*Machine {
     if (depth > MAX_CHILD_DEPTH) return error.MalformedGraph;
-    const m = try Machine.init(rt, allowance, 0);
+    var rd: Reader = .{ .bytes = bytes };
+    const ph = try readHdr(&rd, 1);
+    if (strict and (ph.fuel_left > budget.fuel or ph.bytes_limit > budget.bytes)) return error.InsufficientAllowance;
+    const own_allow: elu.Allowance = .{ .fuel = @min(budget.fuel, ph.fuel_left), .bytes = @min(budget.bytes, if (strict or ph.bytes_limit > 0) ph.bytes_limit else budget.bytes) };
+    budget.fuel -= own_allow.fuel;
+    budget.bytes -= own_allow.bytes;
+    const m = try Machine.init(rt, own_allow, 0);
     errdefer m.close();
     var tx = m.beginMetaTx();
     defer tx.rollback();
     const alloc = m.allocator();
-    var rd: Reader = .{ .bytes = bytes };
-    var dec = try decodeCommon(m, alloc, &rd, 1);
+    var dec = try decodeCommon(m, alloc, &rd, ph);
     defer dec.deinit(m, alloc);
     if (dec.hdr.nframes > 4096 or dec.hdr.nslots > 1_000_000 or dec.hdr.rty_or_handles > elu.MAX_HANDLES) return error.MalformedGraph;
-    m.fuel = @min(allowance.fuel, dec.hdr.fuel_left);
     const frecs = try alloc.alloc(FrameRec, dec.hdr.nframes);
     defer alloc.free(frecs);
     for (0..dec.hdr.nframes) |i| frecs[i] = try rd.val(FrameRec);
     m.slots.appendNTimes(alloc, 0, dec.hdr.nslots) catch return error.MemoryExhausted;
-    for (0..dec.hdr.nslots) |i| m.slots.items[i] = try rd.val(u64);
-    for (frecs) |fr| {
+    var exp_off: usize = 0;
+    for (frecs, 0..) |fr, idx| {
         if (fr.unit_idx >= dec.units.len or fr.fn_idx >= dec.units[fr.unit_idx].fns.len) return error.MalformedGraph;
         const fp = dec.units[fr.unit_idx].fns[fr.fn_idx];
-        if (fr.yield_idx >= fp.yields.len or fr.slots_off + fp.slots.len > m.slots.items.len) return error.MalformedGraph;
+        if (fr.yield_idx >= fp.yields.len or fr.slots_off != exp_off or exp_off + fp.slots.len > m.slots.items.len) return error.MalformedGraph;
+        if (if (idx == 0) fr.ret_slot != elu.NONE_SLOT else blk: {
+            const prev = m.frames.items[idx - 1];
+            break :blk fr.ret_slot < prev.slots_off or fr.ret_slot >= prev.slots_off + prev.func.slots.len or prev.func.slots[fr.ret_slot - prev.slots_off] != rt.types.get(fp.sig).inner;
+        }) return error.MalformedGraph;
         var cl: u64 = fr.closure_ref;
-        if (cl != 0) try resolveTypedRef(&rt.types, dec.ptrs, &cl, fp.sig, false);
-        for (fp.slots, 0..) |st, si| if (st != ty.HANDLE) try decodeVal(&rt.types, dec.ptrs, dec.smap, &m.slots.items[fr.slots_off + si], st, true);
+        if (cl != 0) try resolveTypedRef(&rt.types, dec.ptrs, &cl, fp.sig, false) else if (fp.captures.len > 0) return error.MalformedGraph;
+        errdefer if (cl != 0) m.activePool().release(&rt.types, cl);
+        if (cl != 0 and Pool.slots(cl)[0] != @intFromPtr(fp)) return error.MalformedGraph;
+        errdefer for (fp.slots, 0..) |st, j| if (rt.types.isRef(st)) m.activePool().release(&rt.types, m.slots.items[exp_off + j]);
+        for (fp.slots, 0..) |st, si| {
+            var v = try rd.val(u64);
+            if (st != ty.HANDLE) try decodeVal(&rt.types, dec.ptrs, dec.smap, &v, st, true);
+            m.slots.items[exp_off + si] = v;
+        }
         m.frames.append(alloc, .{ .func = fp, .closure = cl, .slots_off = fr.slots_off, .resume_off = fp.yields[fr.yield_idx], .ret_slot = fr.ret_slot, .own_closure = cl != 0 }) catch return error.MemoryExhausted;
+        exp_off += fp.slots.len;
     }
+    if (exp_off != m.slots.items.len) return error.MalformedGraph;
     for (0..dec.hdr.rty_or_handles) |_| {
         const tag = try rd.val(u8);
-        const gen = try rd.val(u48);
-        if (tag == 0) m.handles.append(alloc, .{ .gen = gen, .kind = .empty }) catch return error.MemoryExhausted else if (tag == 1) {
-            const sb = try rd.slice();
-            const sh = std.mem.bytesToValue(Hdr, if (sb.len >= @sizeOf(Hdr)) sb[0..@sizeOf(Hdr)] else return error.MalformedGraph);
-            const sub = try restoreMachineDepth(rt, sb, .{ .fuel = sh.fuel_left, .bytes = sh.bytes_limit }, depth + 1);
-            errdefer sub.close();
-            m.handles.append(alloc, .{ .gen = gen, .kind = .{ .child = sub } }) catch return error.MemoryExhausted;
-        } else return error.MalformedGraph;
+        const sl: @import("machine.zig").HandleSlot = .{ .gen = @max(try rd.val(u48), 1), .kind = if (tag == 0) .empty else if (tag == 1) .{ .child = try restoreMachineDepth(rt, try rd.slice(), budget, depth + 1, true) } else return error.MalformedGraph };
+        errdefer if (sl.kind == .child) sl.kind.child.close();
+        m.handles.append(alloc, sl) catch return error.MemoryExhausted;
     }
     if (rd.pos != bytes.len) return error.MalformedGraph;
     try tx.commit();

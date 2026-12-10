@@ -100,6 +100,7 @@ pub const CodeUnit = struct {
         const need = std.mem.alignForward(usize, @max(code_buf.len, 1), mem.PAGE);
         if (self.byteSize() + need > self.budget_max) return error.OutOfMemory;
         self.page = try mem.vmAlloc(need, true);
+        _ = self.rt.code_bytes.fetchAdd(self.page.len, .monotonic);
         @memcpy(self.page[0..code_buf.len], code_buf);
         try mem.vmProtect(self.page, true);
         if (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .riscv64) {
@@ -114,7 +115,6 @@ pub const CodeUnit = struct {
             fns[i] = p.f;
         }
         self.fns = fns;
-        _ = self.rt.code_bytes.fetchAdd(self.page.len, .monotonic);
     }
     pub fn deinit(self: *CodeUnit) void {
         if (self.page.len > 0) {

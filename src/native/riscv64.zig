@@ -84,7 +84,9 @@ pub const Emitter = struct {
     }
     pub fn mem(self: *Emitter, store: bool, fp: bool, reg: u8, base: ?u8, idx: u16) !void {
         const bh: u5 = if (base) |b| gpr(b) else 9;
-        const off: i12 = @intCast((if (base != null) idx + 2 else idx) * 8);
+        const raw: u32 = (if (base != null) @as(u32, idx) + 2 else idx) * 8;
+        if (raw > std.math.maxInt(i12)) return error.InvalidForm;
+        const off: i12 = @intCast(raw);
         if (!fp) return if (store) self.sT(bh, gpr(reg), off) else self.iT(0x03, gpr(reg), 3, bh, off);
         if (store) {
             try self.fmv(false, fpr(reg), 5);

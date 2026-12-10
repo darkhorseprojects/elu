@@ -82,6 +82,7 @@ pub const Machine = struct {
         }
         pub fn commit(self: *MetaTx) !void {
             try self.charge();
+            _ = self.m.rt.meta_gen.fetchAdd(1, .acq_rel);
             self.committed = true;
         }
         pub fn rollback(self: *MetaTx) void {
@@ -164,7 +165,7 @@ pub const Machine = struct {
             self.slots.items.len = fr.slots_off;
         }
     }
-    pub fn close(self: *Machine) void {
+    pub fn deinit(self: *Machine) void {
         const p = self.activePool();
         for (self.handles.items) |*sl| self.releaseSlot(sl, false);
         self.unwindFrames();
@@ -182,6 +183,9 @@ pub const Machine = struct {
         }
         self.owned_units.deinit(self.allocator());
         std.debug.assert(self.shared_pool != null or self.pool.used.load(.acquire) == 0);
+    }
+    pub fn close(self: *Machine) void {
+        self.deinit();
         self.rt.gpa.destroy(self);
     }
     pub inline fn topFrame(self: *Machine) *Frame {
@@ -215,6 +219,7 @@ pub const Machine = struct {
     }
     pub fn validateValue(self: *const Machine, val: Value, expected: TypeId) !void {
         const types = &self.rt.types;
+        if (expected >= types.count()) return error.InvalidType;
         if (val.ty != expected) return error.TypeMismatch;
         const d = types.get(expected);
         if (!types.isRef(expected)) return if (ty.normScalar(d, val.bits) == val.bits) {} else error.InvalidCast;
@@ -230,7 +235,10 @@ pub const Machine = struct {
         if (args.len != sig.fields.len) return error.ArityMismatch;
         const off: u32 = @intCast(self.slots.items.len);
         self.slots.appendNTimes(self.allocator(), 0, f.slots.len) catch return error.MemoryExhausted;
-        errdefer self.slots.items.len = off;
+        errdefer {
+            for (sig.fields, 0..) |pf, j| if (self.rt.types.isRef(pf.ty)) self.activePool().release(&self.rt.types, self.slots.items[off + j]);
+            self.slots.items.len = off;
+        }
         for (args, sig.fields, 0..) |a, pf, i| {
             try self.validateValue(a, pf.ty);
             if (self.rt.types.isRef(pf.ty)) Pool.retain(a.bits);
@@ -238,11 +246,8 @@ pub const Machine = struct {
         }
         const own = closure != 0 and (self.frames.items.len == 0 or self.topFrame().closure != closure);
         if (own) Pool.retain(closure);
-        self.frames.append(self.allocator(), .{ .func = f, .closure = closure, .slots_off = off, .ret_slot = ret_slot, .own_closure = own }) catch {
-            if (own) self.activePool().release(&self.rt.types, closure);
-            for (args, sig.fields) |a, pf| if (self.rt.types.isRef(pf.ty)) self.activePool().release(&self.rt.types, a.bits);
-            return error.MemoryExhausted;
-        };
+        errdefer if (own) self.activePool().release(&self.rt.types, closure);
+        self.frames.append(self.allocator(), .{ .func = f, .closure = closure, .slots_off = off, .ret_slot = ret_slot, .own_closure = own }) catch return error.MemoryExhausted;
     }
     pub fn finishFrame(self: *Machine, ret_val: Value) bool {
         const fr = self.frames.pop().?;
@@ -262,6 +267,7 @@ pub const Machine = struct {
         return self.activePool().alloc(obj_ty, length, payload_bytes, self.availHeapBudget());
     }
     pub fn allocBytes(self: *Machine, str_ty: TypeId, bytes: []const u8) !u64 {
+        if (bytes.len > std.math.maxInt(u32)) return error.MemoryExhausted;
         if (str_ty == ty.TEXT and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         const h = try self.allocObj(str_ty, @intCast(bytes.len), bytes.len);
         if (bytes.len > 0) @memcpy(Pool.payload(h)[0..bytes.len], bytes);

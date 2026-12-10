@@ -187,10 +187,13 @@ fn tryCompileParGroup(fb: *FnB, nodes: []const Node, exps: ?[]const TypeId, out:
     var rts: [8]TypeId = undefined;
     var alists: [8][]const u16 = undefined;
     for (nodes, 0..) |n, i| {
+        const ct = if (fb.self_name.len > 0 and std.mem.eql(u8, fb.self_name, n.items[0].text)) try fb.selfSig(fb.ret_ty) else if (fb.findVar(n.items[0].text, false)) |v| if (v.kind == .slot) fb.b.slotTy(v.kind.slot) else return false else return false;
+        const cd = types.get(ct);
+        if (cd.kind != .fn_type or n.items.len - 1 != cd.fields.len or (exps != null and exps.?[i] != cd.inner)) return false;
+    }
+    for (nodes, 0..) |n, i| {
         cs[i] = try fb.val(n.items[0], null);
         const cd = types.get(fb.b.slotTy(cs[i]));
-        if (cd.kind != .fn_type or n.items.len - 1 != cd.fields.len) return false;
-        if (exps) |es| if (es[i] != cd.inner) return false;
         rts[i] = cd.inner;
         var pt: [MAX_ARITY]TypeId = undefined;
         var av: [MAX_ARITY]u16 = undefined;
@@ -806,16 +809,17 @@ fn compileMultiArm(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool, 
     if (is_case and sd.kind != .int and sd.kind != .bool and sd.kind != .symbol and sd.kind != .text) return error.TypeMismatch;
     const arms = if (is_case) args[1..] else args;
     if (arms.len == 0) return error.SyntaxError;
-    var br: Branch = .{ .res_ty = expected, .tail = tail, .total = true };
+    const la = arms[arms.len - 1];
+    const exhaustive = (la.kind == .list and la.items.len >= 2 and la.items[0].kind == .ident and std.mem.eql(u8, la.items[0].text, "else")) or (is_case and sd.kind == .bool and arms.len == 2);
+    if (!exhaustive and expected != null and expected.? != ty.UNIT and expected.? != ty.NEVER) return error.TypeMismatch;
+    var br: Branch = .{ .res_ty = if (exhaustive) expected else ty.UNIT, .tail = tail, .total = exhaustive };
     var seen_bits: std.ArrayList(u64) = .empty;
     var seen_strs: std.ArrayList([]const u8) = .empty;
-    var exhaustive = false;
     for (arms, 0..) |arm, ai| {
         if (arm.kind != .list or arm.items.len < 2) return error.SyntaxError;
         const k = arm.items[0];
         if (k.kind == .ident and std.mem.eql(u8, k.text, "else")) {
             if (ai + 1 != arms.len) return error.SyntaxError;
-            exhaustive = true;
             try br.runArm(fb, arm.items[1..], .{}, true, true);
             break;
         }
@@ -843,10 +847,8 @@ fn compileMultiArm(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool, 
         } else cj = try compileCond(fb, k);
         const post_cmp = fb.b.span_cost;
         try br.runArm(fb, arm.items[1..], cj, true, last_bool);
-        if (last_bool) exhaustive = true else try br.endArm(fb, cj.br_off, post_cmp);
+        if (!last_bool) try br.endArm(fb, cj.br_off, post_cmp);
     }
-    br.total = exhaustive;
-    if (!br.total and expected != null and expected.? != ty.UNIT and expected.? != ty.NEVER) return error.TypeMismatch;
     return br.finish(fb);
 }
 
