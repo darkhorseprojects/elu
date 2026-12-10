@@ -1,29 +1,26 @@
 # std/http.elu - HTTP/1.1 client over std/net with status, line-anchored headers, strict Content-Length, and chunked decoding
 [let net   [import :std :net]]
 [let bytes [import :std :bytes]]
-[let cat   [get bytes :concat]]
-[let slice [get bytes :slice]]
+[let cat   [bytes :concat]]
+[let slice [bytes :slice]]
 [type Bytes [vec u8]]
-
 [let find-crlf2 [lambda [b [vec u8] i u64]
   [cond
     [[<= [len b] [+ i 3]] nil]
-    [[= [get b i] 13]
-      [if [= [get b [+ i 1]] 10]
-        [if [= [get b [+ i 2]] 13]
-          [if [= [get b [+ i 3]] 10] i [find-crlf2 b [+ i 1]]]
+    [[= [b i] 13]
+      [if [= [b [+ i 1]] 10]
+        [if [= [b [+ i 2]] 13]
+          [if [= [b [+ i 3]] 10] i [find-crlf2 b [+ i 1]]]
           [find-crlf2 b [+ i 1]]]
         [find-crlf2 b [+ i 1]]]]
     [else [find-crlf2 b [+ i 1]]]]
   ?u64]]
-
 [let find-crlf [lambda [b [vec u8] i u64]
   [cond
     [[<= [len b] [+ i 1]] nil]
-    [[= [get b i] 13] [if [= [get b [+ i 1]] 10] i [find-crlf b [+ i 1]]]]
+    [[= [b i] 13] [if [= [b [+ i 1]] 10] i [find-crlf b [+ i 1]]]]
     [else [find-crlf b [+ i 1]]]]
   ?u64]]
-
 [let hex-digit [lambda [c u8]
   [cond
     [[<= 48 c] [if [<= c 57] [- [cast c u64] 48]
@@ -31,36 +28,31 @@
         [if [<= 97 c] [if [<= c 102] [- [cast c u64] 87] 99] 99]] 99]]]
     [else 99]]
   u64]]
-
 [let parse-uint-strict [lambda [b [vec u8] i u64 end u64 base u64 acc u64 seen bool]
   [cond
     [[<= end i] [if seen acc nil]]
     [else
-      [let d [hex-digit [get b i]]]
+      [let d [hex-digit [b i]]]
       [if [< d base]
         [parse-uint-strict b [+ i 1] end base [+ [* acc base] d] true]
         [if seen acc nil]]]]
   ?u64]]
-
 [let lower-ascii [lambda [c u8]
   [if [<= 65 c] [if [<= c 90] [+ c 32] c] c]
   u8]]
-
 [let eq-ci [lambda [b [vec u8] off u64 pat [vec u8] j u64]
   [cond
     [[= j [len pat]] true]
     [[<= [len b] [+ off j]] false]
-    [[= [lower-ascii [get b [+ off j]]] [get pat j]] [eq-ci b off pat [+ j 1]]]
+    [[= [lower-ascii [b [+ off j]]] [pat j]] [eq-ci b off pat [+ j 1]]]
     [else false]]
   bool]]
-
 [let find-ci [lambda [h [vec u8] i u64 pat [vec u8]]
   [cond
     [[<= [len h] i] nil]
     [[eq-ci h i pat 0] [+ i [len pat]]]
     [else [find-ci h [+ i 1] pat]]]
   ?u64]]
-
 [let find-header-val [lambda [h [vec u8] pat [vec u8]]
   [cond
     [[let off [find-ci h 0 pat]]
@@ -68,22 +60,19 @@
       [slice h off end]]
     [else nil]]
   ?Bytes]]
-
 [let skip-ws [lambda [b [vec u8] i u64]
   [cond
     [[< i [len b]]
-      [let c [get b i]]
+      [let c [b i]]
       [if [= c 32] [skip-ws b [+ i 1]] [if [= c 9] [skip-ws b [+ i 1]] i]]]
     [else i]]
   u64]]
-
 [let find-space [lambda [b [vec u8] i u64]
   [cond
     [[<= [len b] i] 0]
-    [[= [get b i] 32] [+ i 1]]
+    [[= [b i] 32] [+ i 1]]
     [else [find-space b [+ i 1]]]]
   u64]]
-
 [let decode-chunked [lambda [b [vec u8] pos u64 acc [vec u8]]
   [cond
     [[let eol [find-crlf b pos]]
@@ -93,8 +82,8 @@
             [[= sz 0]
               [let end [+ eol 4]]
               [if [<= end [len b]]
-                [if [= [get b [+ eol 2]] 13]
-                  [if [= [get b [+ eol 3]] 10] acc nil]
+                [if [= [b [+ eol 2]] 13]
+                  [if [= [b [+ eol 3]] 10] acc nil]
                   nil]
                 nil]]
             [else
@@ -102,8 +91,8 @@
               [let data-end [+ data-start sz]]
               [let next [+ data-end 2]]
               [if [<= next [len b]]
-                [if [= [get b data-end] 13]
-                  [if [= [get b [+ data-end 1]] 10]
+                [if [= [b data-end] 13]
+                  [if [= [b [+ data-end 1]] 10]
                     [decode-chunked b next [cat acc [slice b data-start data-end]]]
                     nil]
                   nil]
@@ -111,7 +100,6 @@
         [else nil]]]
     [else nil]]
   ?Bytes]]
-
 [let is-complete [lambda [raw [vec u8]]
   [cond
     [[let sep [find-crlf2 raw 0]]
@@ -129,7 +117,6 @@
         [else false]]]
     [else false]]
   bool]]
-
 [let parse-response [lambda [raw [vec u8]]
   [cond
     [[let sep [find-crlf2 raw 0]]
@@ -153,23 +140,21 @@
         [else [node :status status :headers [cast hdr-bytes text] :body body-raw]]]]
     [else [node :status -1 :headers "" :body raw]]]
   [node :status i64 :headers text :body [vec u8]]]]
-
-[node
-  :parse parse-response
-  :get [lambda [host text port u16 path text]
-    [let req [cat [cat [cast "GET " [vec u8]] [cast path [vec u8]]]
-                  [cat [cat [cast " HTTP/1.1\r\nHost: " [vec u8]] [cast host [vec u8]]]
-                       [cast "\r\nConnection: close\r\n\r\n" [vec u8]]]]]
-    [let sock [[get net :connect] host port]]
-    [[get net :write-bytes] sock req]
-    [let read-all [lambda [acc [vec u8]]
-      [cond
-        [[is-complete acc] acc]
-        [else
-          [let chunk [[get net :read-bytes] sock 16384]]
-          [if [= [len chunk] 0] acc [read-all [cat acc chunk]]]]]
-      [vec u8]]]
-    [let raw [read-all [vec 0 0 u8]]]
-    [[get net :close] sock]
-    [parse-response raw]
-    [node :status i64 :headers text :body [vec u8]]]]
+:parse parse-response
+:get [lambda [host text port u16 path text]
+  [let req [cat [cat [cast "GET " [vec u8]] [cast path [vec u8]]]
+                [cat [cat [cast " HTTP/1.1\r\nHost: " [vec u8]] [cast host [vec u8]]]
+                     [cast "\r\nConnection: close\r\n\r\n" [vec u8]]]]]
+  [let sock [[net :connect] host port]]
+  [[net :write-bytes] sock req]
+  [let read-all [lambda [acc [vec u8]]
+    [cond
+      [[is-complete acc] acc]
+      [else
+        [let chunk [[net :read-bytes] sock 16384]]
+        [if [= [len chunk] 0] acc [read-all [cat acc chunk]]]]]
+    [vec u8]]]
+  [let raw [read-all [vec 0 0 u8]]]
+  [[net :close] sock]
+  [parse-response raw]
+  [node :status i64 :headers text :body [vec u8]]]

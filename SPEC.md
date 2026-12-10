@@ -15,20 +15,21 @@
   - Named: `[node :k0 T0 :k1 T1 ...]` (`N * 8` B slot array)
 
 ## 3. Core Forms & Primitives (21 + 13 Operators)
-- Value binding: `[let name expr]` (flat in the enclosing scope; `[let f [lambda ...]]` binds `f` inside its own lambda body for zero-alloc tail recursion; compile-time immediates are never closure-captured)
+- Value binding: `[let name expr]` (flat in the enclosing scope; `[let [:a :b] mod]` destructures node fields; `[let f [lambda ...]]` binds `f` inside its own lambda body for zero-alloc tail recursion; compile-time immediates are never closure-captured)
 - Type alias: `[type Name TypeExpr]`
 - Lambda: `[lambda [p0 T0 ...] body... RetT]`
 - Branching & Optional Unwrap: `[if cond then else]` (2-way), `[when cond body...]` (1-way `void`), `[cond [c0 body0...] ... [else body...]]` (multi-way), and `[case expr [lit0 body0...] ... [else body...]]` (constant value dispatch, compile-time duplicate rejection). Any `if`/`when`/`cond` condition may be `[let x opt]` to unwrap `?T -> T` scoped to the true branch.
-- Call: `[f a0 ...]` (self tail-call compiles to zero-alloc loop)
+- Call: `[f a0 ...]` (self tail-call compiles to zero-alloc loop; `2..8` pure sibling calls with disjoint mutable args auto-parallelize via `par_group`)
 - Containers:
   - Dynamic array: `[vec len init T]` -> `[vec T]`
   - Fixed positional: `[node e0 e1 ...]`
   - Fixed named: `[node :k0 e0 :k1 e1 ...]`
-- Access & Mutation (all mutators return their mutated target `dst`/`obj`):
-  - `[get x idx_or_key]` (`vec`/`text`: `u64`; fixed `node`: compile-time int or `:key`, compiled to 1 inline native load)
-  - `[set x idx_or_key val]` -> `x` (fixed `node` compiles to 1 inline native store)
+- Access, Mutation & Deep Copy (all mutators return their mutated target `dst`/`obj`):
+  - Callable container indexing: `[x k0 k1 ...]` (`vec`/`text`: `u64`; fixed `node`: compile-time int or `:key`, compiled to 1 inline native load)
+  - Path mutation: `[put x k0 ... val]` -> `x` (fixed `node` compiles to 1 inline native store; `[vec any]` checks acyclicity via `containsPtr`)
   - `[len x]` -> `u64`
-  - `[copy dst dst_off src src_off count]` -> `dst` (overlap-safe, overflow-checked)
+  - `[copy dst dst_off src src_off count]` -> `dst` (overlap-safe, overflow-checked, acyclicity-checked on `[vec any]`)
+  - `[clone x]` -> deep structural copy of `x`
 - Math / Bitwise / Compare / SIMD (same-type operands):
   - Scalar: `+`, `-`, `*`, `/` (traps div0/overflow), `%`, `band`, `bor`, `bxor`, `shl`, `shr` (signed = arith, unsigned = logical; traps if `>= bits`), `=`, `<`, `<=` -> `bool`
   - SIMD (3-arg on `[vec f64|f32|i64|i32|u64|u32]`): `[+ dst a b]`, `[- dst a b]`, `[* dst a b]`, `[/ dst a b]` -> `dst`
@@ -38,8 +39,8 @@
 - Modules, Machines & Reflection:
   - `[import :std :name]` / `[import :file "path.elu"]` / `[import :host :name]` (host requires grant; denied in `[spawn]`)
   - `[spawn code env fuel bytes]` -> `handle` (compiles `code` `text` with `env` = `nil` or named `[node :k v ...]` and `0` ambient grants into an isolated child machine)
-  - `[step child_handle quantum]` -> `[node :status symbol :val any]` (`:ready`, `:done`, `:failed`, `:pending`)
-  - `[view val]` -> `[vec u8]` (unified `ELUG` v8 portable value graph, or live paused child machine snapshot when `val` is a `handle`)
+  - `[step child_handle quantum]` -> `[node :status symbol :val any]` (`:ready`, `:done`, `:failed`, `:yield`)
+  - `[view val]` -> `[vec u8]` (unified `ELUG` v1 portable value graph, or live paused child machine snapshot when `val` is a `handle`)
   - `[restore bytes T]` -> `T` (or `any` if `T` omitted; restores a value graph, or resumes a paused child machine when `T` is `handle`)
   - `[fail :reason]` -> `never` (aborts machine with `:reason`)
 
@@ -48,7 +49,7 @@ Two-layer architecture: only leaf capability modules (`fs`, `net`, `sys`, `crypt
 - `iter`: `:range :fold :map :filter :find :zip :enumerate`
 - `list`: `:new :reserve :push :pop :to-vec :slice :reverse :binary-search`
 - `map`: `:new :get :set :remove` (auto-rehashing)
-- `bytes`: `:slice :concat :read-u32le :hex/encode :hex/decode :base64/encode :base64/decode :base64url/encode :base64url/decode`
+- `bytes`: `:slice :concat :read-u32le :hex :base64 :base64url (each {:encode :decode})`
 - `text`: `:starts-with :ends-with :find :format-int :parse-int :format-float :parse-float`
 - `json`: `:parse :stringify :null :bool :num :str :arr :obj :kind :as-bool :as-num :as-str :as-arr :as-obj :at :get` (strict RFC 8259, composed over `std/text`)
 - `math`: `:bnot :abs :min :max :clamp :floor :ceil :round :lerp :sqrt :hypot :exp :sin :cos :sum :product :mean :variance :dot :scale :random/new :random/next`
@@ -56,16 +57,22 @@ Two-layer architecture: only leaf capability modules (`fs`, `net`, `sys`, `crypt
 - `fs`: `:read :write :exists :mkdir :remove :rename :stat-size`
 - `net`: `:connect :listen :accept :read :write :read-bytes :write-bytes :close`
 - `http`: `:parse :get` (`[get host port path]`, composed over `std/net` + `std/bytes`)
-- `sys`: `:print :println :read-line :args :env :now-ns :monotonic-ns :sleep-ns :proc/run`
+- `sys`: `:print :println :read-line :args :env :now-ns :monotonic-ns :sleep-ns :proc ({:run})`
 - `task`: `:run :run-all` (cooperative scheduler over core `spawn`/`step`)
 - `pkg`: `:load-manifest :pack` (composed over `std/fs` + `std/crypto`)
 - `cli`: `:args :read-line :has-flag :flag-value :repl` (composed over `std/sys`)
 - `dev`: `:assert :test :run` (composed over `std/sys`; attach `:tests [node [node :name "..." :fn [lambda [] ... bool]]]` to any file for `elu test`)
 
 ## 5. Safety Model
-1. **Memory & Pointer Integrity**: Machines only dereference pointers inside their own `Arena`. `[bits x T]` is statically restricted to equal-width non-ref scalars; vec/text indexing and `copy` are overflow-checked; `text` is UTF-8 validated; host sockets use a typed 1-based handle table (no raw pointers).
+1. **Non-Moving Atomic-RC Memory & Acyclicity**: Each machine allocates from a budgeted, non-moving atomic-RC `Pool` with zero tracing/compacting GC. Every reference is deterministically released on overwrite, tail-loop reset, frame exit, or failure unwind (`Machine.close()` asserts `pool.used == 0`). `[vec any]` mutations (`put`/`copy`) enforce acyclicity via `containsPtr` (`InvalidReference`). `[bits x T]` is statically restricted to equal-width non-ref scalars; vec/text indexing and `copy` are overflow-checked; `text` is UTF-8 validated; host resources use a generational handle table (`MAX_HANDLES = 4096`).
 2. **Type & Arithmetic Soundness**: Division by zero, signed `minInt / -1`, shifts `>= bits`, out-of-range numeric casts, `any` tag mismatches, and invalid `[spawn]` targets trap cleanly.
-3. **Resource Bounds & Soft-Quantum Scheduling**: Total execution is strictly bounded by `allowance.fuel` (hard cap, enforced before dynamic operations and during graph traversal), and `allowance.bytes` (heap, `CodeUnit` slabs, frame slots, scratch buffers, and transactional metadata quota with rollback on exhaustion). Cooperative scheduling uses **soft-quantum** semantics: native basic blocks settle fuel at every branch, loop back-edge, call, return, and runtime op (so a single straight-line block can overshoot `allowance.fuel` by at most its own instruction count before trapping), and a single atomic runtime op or GC pause may overrun the current `quantum` slice by at most its own cost before yielding. Hard caps bound compiler nesting (`MAX_COMPILE_DEPTH = 128`), call depth (`MAX_FRAME_DEPTH = 1024`), slots per function (`MAX_SLOTS = 255`), arity (`MAX_ARITY = 32`), child machines (`MAX_CHILDREN = 256`), and checkpoint child nesting (`MAX_CHILD_DEPTH = 16`).
-4. **Capability Isolation & Attenuation**: Zero ambient I/O; child `[spawn]` machines receive `0` grants; `grants` can only shrink (`ch.grants = g & self.grants`) and are checked at both compile time and runtime.
-5. **Hostile Deserialization (`ELUG` v8)**: Unified `ELUG` v8 value and machine checkpoints pre-validate header counts against input size (blocking OOM bombs), reject non-reference or unboxed-optional heap records and mismatched fixed-node lengths before allocation, validate packed `bool` vector padding bits, canonical scalars, UTF-8 validity, ref/symbol bounds, and trailing bytes, skip uninitialized frame slots via per-yield-point `init_slots` masks, serialize closures and pinned imports from source with `0` grants, and recursively checkpoint pure `.ready` child machines (`grants == 0`, no host handles) and reclaimed handles with exact bottom-up parent fuel/byte conservation. `Runtime` metadata (`types`/`symbols`/`hosts`) is single-threaded: concurrent async host callbacks under `host.runAll` must not mutate `Runtime` metadata without external synchronization.
-6. **W^X Native Codegen & Host Hygiene**: Executable slabs transition strictly `RW -> RX` (never `RWX`), credit checks auto-flush within target immediates across x86-64/AArch64/RISC-V 64, and host resources close deterministically on teardown.
+3. **Resource Bounds & Soft-Quantum Scheduling**: Total execution is bounded by `allowance.fuel` (monotonically sliced across child/parallel machines and enforced before dynamic operations and during graph traversal) and `allowance.bytes` (pool objects, `CodeUnit` slabs, frame slots, scratch buffers, and transactional metadata quota with rollback on exhaustion). Hard caps bound compiler nesting (`MAX_COMPILE_DEPTH = 128`), call depth (`4096`), slots per function (`255`), arity (`MAX_ARITY = 32`), handles (`MAX_HANDLES = 4096`), and checkpoint child nesting (`MAX_CHILD_DEPTH = 16`).
+4. **Deterministic Auto-Parallelism**: `par_group` dispatches `2..8` pure sibling calls across worker threads sharing the parent's non-moving `Pool` with carved local fuel slices only when mutable arguments are provably disjoint. Results and failure reasons follow strict left-to-right order, matching single-threaded execution (`max_workers = 0`).
+5. **Capability Isolation & Attenuation**: Zero ambient I/O; child `[spawn]` machines receive `0` grants; `grants` are checked at both compile time and runtime; `Runtime` metadata (`types`/`symbols`/`hosts`) is mutex-guarded.
+6. **Hostile Deserialization (`ELUG` v1)**: Unified `ELUG` v1 value and machine checkpoints pre-validate header counts, reject invalid heap records and mismatched fixed-node lengths, validate packed `bool` vector padding bits, canonical scalars, UTF-8 validity, ref/symbol bounds, and trailing bytes, free partially decoded objects safely via `Pool.freeRaw` on malformed input, serialize closures and pinned imports from source with `0` grants, and recursively checkpoint pure `.ready` child machines (`grants == 0`, no host handles) with exact bottom-up fuel/byte conservation.
+7. **W^X Native Codegen & Host Hygiene**: Executable slabs transition strictly `RW -> RX` (never `RWX`), credit checks auto-flush within target immediates across x86-64/AArch64/RISC-V 64, and host resources close deterministically on teardown.
+
+## 6. File-as-Node & Native Extensions
+- Any `.elu` file with top-level `:key val` fields compiles directly to a `[node ...]` (`[let]`/`[type]` stay private locals; `[import]` compiles each module once in an isolated frame).
+- Containers (`node`, `vec`, `text`) are directly callable with path keys (`[bytes :base64url :encode]`, `[rows 0 :id]`); `[put obj k... val]` mutates by path; `[let [:a :b] mod]` destructures node fields.
+- Load native shared-library extensions via `elu --ext libfoo.so ...` or `ELU_EXT=path1:path2` (entrypoint `bool elu_ext_init(const EluExtHost *host)` in `include/elu.h`; `[spawn]` sandboxes still inherit `0` grants).

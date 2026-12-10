@@ -1,17 +1,2 @@
-# std/fs.elu - Filesystem access via host :fs/*
-[let fs-read      [import :host :fs/read]]
-[let fs-write     [import :host :fs/write]]
-[let fs-exists    [import :host :fs/exists]]
-[let fs-mkdir     [import :host :fs/mkdir]]
-[let fs-remove    [import :host :fs/remove]]
-[let fs-rename    [import :host :fs/rename]]
-[let fs-stat-size [import :host :fs/stat-size]]
-
-[node
-  :read      fs-read
-  :write     fs-write
-  :exists    fs-exists
-  :mkdir     fs-mkdir
-  :remove    fs-remove
-  :rename    fs-rename
-  :stat-size fs-stat-size]
+# std/fs.elu - Filesystem access via host :fs
+[import :host :fs]

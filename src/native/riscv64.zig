@@ -23,7 +23,6 @@ pub const Emitter = struct {
     ca: u5 = 0,
     cb: u5 = 0,
     cfp: bool = false,
-
     pub fn init(gpa: std.mem.Allocator) Emitter {
         return .{ .gpa = gpa };
     }
@@ -84,14 +83,14 @@ pub const Emitter = struct {
         try self.iT(0x67, 0, 0, 1, 0);
     }
     pub fn mem(self: *Emitter, store: bool, fp: bool, reg: u8, base: ?u8, idx: u16) !void {
-        const base_hw: u5 = if (base) |b| gpr(b) else 9;
+        const bh: u5 = if (base) |b| gpr(b) else 9;
         const off: i12 = @intCast((if (base != null) idx + 2 else idx) * 8);
-        if (!fp) return if (store) self.sT(base_hw, gpr(reg), off) else self.iT(0x03, gpr(reg), 3, base_hw, off);
+        if (!fp) return if (store) self.sT(bh, gpr(reg), off) else self.iT(0x03, gpr(reg), 3, bh, off);
         if (store) {
             try self.fmv(false, fpr(reg), 5);
-            try self.sT(base_hw, 5, off);
+            try self.sT(bh, 5, off);
         } else {
-            try self.iT(0x03, 5, 3, base_hw, off);
+            try self.iT(0x03, 5, 3, bh, off);
             try self.fmv(true, fpr(reg), 5);
         }
     }

@@ -17,7 +17,6 @@ const fp_tbl = [_]u32{ 0x1e602800, 0x1e603800, 0x1e600800, 0x1e601800, 0, 0, 0 }
 pub const Emitter = struct {
     buf: std.ArrayList(u8) = .empty,
     gpa: std.mem.Allocator,
-
     pub fn init(gpa: std.mem.Allocator) Emitter {
         return .{ .gpa = gpa };
     }
@@ -67,14 +66,14 @@ pub const Emitter = struct {
         try self.insn(0xd65f03c0);
     }
     pub fn mem(self: *Emitter, store: bool, fp: bool, reg: u8, base: ?u8, idx: u16) !void {
-        const base_hw: u5 = if (base) |b| gpr(b) else 20;
+        const bh: u5 = if (base) |b| gpr(b) else 20;
         const off: u12 = @intCast(if (base != null) idx + 2 else idx);
-        if (!fp) return self.mem64(store, gpr(reg), base_hw, off);
+        if (!fp) return self.mem64(store, gpr(reg), bh, off);
         if (store) {
             try self.fmov(false, fpr(reg), 15);
-            try self.mem64(true, 15, base_hw, off);
+            try self.mem64(true, 15, bh, off);
         } else {
-            try self.mem64(false, 15, base_hw, off);
+            try self.mem64(false, 15, bh, off);
             try self.fmov(true, fpr(reg), 15);
         }
     }

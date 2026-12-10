@@ -6,10 +6,10 @@ fn fuzzCompile(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     const tokens = [_][]const u8{
-        "[",     "]",     " ",      "\n",     "let ",   "lambda ",  "if ",                  "cond ",   "case ", "vec ", "node ", "get ", "set ",
-        "cast ", "bits ", "spawn ", "step ",  "view ",  "restore ", "fail ",                "import ", "+ ",    "/ ",   "= ",    "x",    "y",
-        "f",     ":a",    ":b",     "0",      "1",      "-1",       "99999999999999999999", "1.5",     "true",  "nil",  "i64",   "u8",   "f64",
-        "?i64",  "text",  "any",    "handle", "\"hi\"", "\"\\x\"",  "`raw`",                "``r``",   "#c\n",
+        "[",     "]",     " ",      "\n",    "let ",  "lambda ",  "if ",    "cond ",                "case ", "vec ",  "node ", "put ",
+        "cast ", "bits ", "spawn ", "step ", "view ", "restore ", "fail ",  "import ",              "+ ",    "/ ",    "= ",    "x",
+        "y",     "f",     ":a",     ":b",    "0",     "1",        "-1",     "99999999999999999999", "1.5",   "true",  "nil",   "i64",
+        "u8",    "f64",   "?i64",   "text",  "any",   "handle",   "\"hi\"", "\"\\x\"",              "`raw`", "``r``", "#c\n",
     };
     var buf: [256]u8 = undefined;
     var rt = try elu.Runtime.init(alloc);
@@ -31,10 +31,10 @@ fn fuzzCompile(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
             }
             break :blk pos;
         };
-        if (elu.compile_mod.compileWithGrants(&rt, alloc, buf[0..len], null, &.{}, 0, .none, null, 256 * 1024)) |f| {
-            f.unit.release();
+        if (elu.compile_mod.compile(&rt, alloc, buf[0..len], .{ .grants = 0, .max_bytes = 256 * 1024 })) |f| {
+            f.unit.deinit();
         } else |_| {}
-        try testing.expectEqual(@as(usize, 0), rt.live_units);
+        try testing.expectEqual(@as(usize, 0), rt.code_bytes.load(.monotonic));
     }
 }
 
@@ -54,16 +54,13 @@ fn fuzzSandboxExec(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
         const kind = rng.intRangeLessThan(u8, 0, 4);
         const src = switch (kind) {
             0 => std.fmt.bufPrint(&src_buf, "[{s} {d} {d}]", .{ op, a, b }) catch unreachable,
-            1 => std.fmt.bufPrint(&src_buf, "[let v [vec [cast {d} u64] {d} i64]] [get v [cast {d} u64]]", .{ n, a, rng.intRangeAtMost(u64, 0, 220) }) catch unreachable,
+            1 => std.fmt.bufPrint(&src_buf, "[let v [vec [cast {d} u64] {d} i64]] [v [cast {d} u64]]", .{ n, a, rng.intRangeAtMost(u64, 0, 220) }) catch unreachable,
             2 => std.fmt.bufPrint(&src_buf, "[let f [lambda [k i64] [if [<= k 0] 0 [f [- k 1]]] i64]] [f {d}]", .{rng.intRangeAtMost(i64, 0, 2000)}) catch unreachable,
             else => std.fmt.bufPrint(&src_buf, "[let c [spawn `[{s} {d} {d}]` nil [cast 200 u64] [cast 65536 u64]]] [step c [cast 200 u64]]", .{ op, a, b }) catch unreachable,
         };
-        const f = elu.compile_mod.compileWithGrants(&rt, alloc, src, null, &.{}, 0, .none, null, 256 * 1024) catch continue;
-        defer f.unit.release();
         const budget = elu.Allowance{ .fuel = 500, .bytes = 128 * 1024 };
-        const m = elu.Machine.create(&rt, f, &.{}, budget) catch continue;
+        const m = rt.spawn(src, .{ .compile = .{ .grants = 0 }, .allowance = budget }) catch continue;
         defer m.close();
-        m.grants = 0;
         const st = m.advance(500, null) catch continue;
         try testing.expect(st == .done or st == .failed or st == .ready);
         try testing.expect(m.fuel_used <= budget.fuel);
@@ -77,27 +74,21 @@ fn fuzzGraphDecoder(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
     var rt = try elu.Runtime.init(alloc);
     defer rt.deinit();
 
-    // Seed valid value & machine snapshots as mutation bases.
-    const fv = try rt.compile("[let x 7] [node :v [vec [cast 4 u64] true bool] :f [lambda [y i64] [+ x y] i64]]", null, &.{});
-    defer fv.unit.release();
-    const mv = try rt.create(fv, &.{}, .{ .fuel = 50_000, .bytes = 2 * 1024 * 1024 });
+    const mv = try rt.spawn("[let x 7] [node :v [vec [cast 4 u64] true bool] :f [lambda [y i64] [+ x y] i64]]", .{ .allowance = .{ .fuel = 50_000, .bytes = 2 * 1024 * 1024 } });
     defer mv.close();
     const sv = try mv.advance(50_000, null);
-    const val_snap = try elu.graph.view(alloc, mv, sv.done);
+    const val_snap = try elu.graph.view(alloc, mv, sv.done, .{});
     defer alloc.free(val_snap);
 
-    const fm = try rt.compile("[let loop [lambda [n i64] [if [= n 0] 1 [loop [- n 1]]] i64]] [loop 50]", null, &.{});
-    defer fm.unit.release();
-    const mm = try rt.create(fm, &.{}, .{ .fuel = 50_000, .bytes = 1024 * 1024 });
+    const mm = try rt.spawn("[let loop [lambda [n i64] [if [= n 0] 1 [loop [- n 1]]] i64]] [loop 50]", .{ .compile = .{ .grants = 0 }, .allowance = .{ .fuel = 50_000, .bytes = 1024 * 1024 } });
     defer mm.close();
-    mm.grants = 0;
     _ = try mm.advance(5, null);
-    const mach_snap = try elu.graph.viewMachine(alloc, mm);
+    const mach_snap = try elu.graph.viewMachine(alloc, mm, .{});
     defer alloc.free(mach_snap);
 
     var rt2 = try elu.Runtime.init(alloc);
     defer rt2.deinit();
-    const dst = try elu.Machine.initEmpty(&rt2, .{ .fuel = 200_000, .bytes = 4 * 1024 * 1024 }, 0);
+    const dst = try elu.Machine.init(&rt2, .{ .fuel = 200_000, .bytes = 4 * 1024 * 1024 }, 0);
     defer dst.close();
 
     var scratch: [4096]u8 = undefined;
@@ -121,20 +112,22 @@ fn fuzzGraphDecoder(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
                 },
             }
         }
-        const types_before = rt2.types.map.count();
-        const syms_before = rt2.symbols.items.len;
-        dst.allowance.fuel = 200_000;
+        const types_before = rt2.types.count();
+        const syms_before = rt2.symCount();
+        dst.fuel = 200_000;
         if (is_mach) {
-            if (elu.graph.restoreMachine(alloc, dst, scratch[0..len])) |cid| {
-                dst.reclaimHandle(cid);
+            if (elu.graph.restoreKind(dst, scratch[0..len], 1)) |v| {
+                dst.reclaimHandle(v.bits);
             } else |_| {
-                try testing.expectEqual(types_before, rt2.types.map.count());
-                try testing.expectEqual(syms_before, rt2.symbols.items.len);
+                try testing.expectEqual(types_before, rt2.types.count());
+                try testing.expectEqual(syms_before, rt2.symCount());
             }
         } else {
-            if (elu.graph.restore(alloc, dst, scratch[0..len])) |_| {} else |_| {
-                try testing.expectEqual(types_before, rt2.types.map.count());
-                try testing.expectEqual(syms_before, rt2.symbols.items.len);
+            if (elu.graph.restore(dst, scratch[0..len])) |v| {
+                if (rt2.types.isRef(v.ty)) dst.activePool().release(&rt2.types, v.bits);
+            } else |_| {
+                try testing.expectEqual(types_before, rt2.types.count());
+                try testing.expectEqual(syms_before, rt2.symCount());
             }
         }
     }

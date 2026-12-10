@@ -10,7 +10,6 @@ extern "C" {
 #endif
 
 typedef struct EluRuntime EluRuntime;
-typedef struct EluFn EluFn;
 typedef struct EluMachine EluMachine;
 
 typedef uint32_t EluTypeId;
@@ -23,17 +22,14 @@ enum {
     ELU_TY_TEXT   = 3,
     ELU_TY_NEVER  = 4,
     ELU_TY_ANY    = 5,
-    ELU_TY_HANDLE = 6,
-    ELU_TY_I8     = 7,
-    ELU_TY_I16    = 8,
-    ELU_TY_I32    = 9,
-    ELU_TY_I64    = 10,
-    ELU_TY_U8     = 11,
-    ELU_TY_U16    = 12,
-    ELU_TY_U32    = 13,
-    ELU_TY_U64    = 14,
-    ELU_TY_F32    = 15,
-    ELU_TY_F64    = 16
+    ELU_TY_I64    = 6,
+    ELU_TY_U8     = 7,
+    ELU_TY_U16    = 8,
+    ELU_TY_U32    = 9,
+    ELU_TY_U64    = 10,
+    ELU_TY_F32    = 11,
+    ELU_TY_F64    = 12,
+    ELU_TY_HANDLE = 13
 };
 
 typedef struct EluValue {
@@ -75,9 +71,7 @@ EluRuntime *elu_runtime_new(void);
 void elu_runtime_free(EluRuntime *rt);
 void elu_last_error(const EluRuntime *rt, EluError *out_err);
 
-/* Compilation & host authority registration */
-EluFn *elu_compile(EluRuntime *rt, const char *src, size_t src_len, uint64_t grants);
-void elu_fn_release(EluFn *fn);
+/* Host authority registration (every host call yields uniformly) */
 int32_t elu_register_host(
     EluRuntime *rt,
     const char *name,
@@ -85,26 +79,48 @@ int32_t elu_register_host(
     size_t param_count,
     EluTypeId ret_ty,
     EluHostCallback cb,
-    void *user_ctx,
-    bool is_async
+    void *user_ctx
 );
 
-/* Machine execution & stack trace */
-EluMachine *elu_machine_new(EluRuntime *rt, EluFn *entry, uint64_t fuel, uint64_t bytes, uint64_t grants);
+/* Unified Machine lifecycle & execution */
+EluMachine *elu_machine_open(EluRuntime *rt, const char *src, size_t src_len, uint64_t fuel, uint64_t bytes, uint64_t grants);
 void elu_machine_close(EluMachine *m);
 int elu_advance(EluMachine *m, uint64_t quantum, const EluValue *reply_or_null, EluState *out_state);
+int elu_dispatch_yield(EluMachine *m, EluValue *out_reply);
 size_t elu_stack_trace(const EluMachine *m, char *buf, size_t buf_len);
 
 /* Text value helpers */
 int elu_alloc_text(EluMachine *m, const char *data, size_t len, EluValue *out_val);
 int elu_borrow_text(const EluMachine *m, EluValue val, const char **out_ptr, size_t *out_len);
 
-/* Portable ELUG checkpoints (free returned buffers with elu_bytes_free) */
+/* Portable ELUG v1 checkpoints (free returned buffers with elu_bytes_free) */
 uint8_t *elu_view(const EluMachine *m, EluValue val, size_t *out_len);
 int elu_restore(EluMachine *m, const uint8_t *bytes, size_t len, EluValue *out_val);
 uint8_t *elu_view_machine(const EluMachine *m, size_t *out_len);
 uint64_t elu_restore_machine(EluMachine *parent, const uint8_t *bytes, size_t len);
 void elu_bytes_free(uint8_t *ptr, size_t len);
+
+/* Native extension ABI (elu --ext libfoo.so / ELU_EXT) */
+typedef EluHostCallback EluExtCb;
+
+typedef struct EluExtHost {
+    void *rt;
+    int32_t (*register_host)(void *rt, const char *name, const uint32_t *param_tys, size_t param_count, uint32_t ret_ty, EluExtCb cb, void *user_ctx);
+    int (*alloc_text)(EluMachine *m, const uint8_t *data, size_t len, EluValue *out);
+    int (*alloc_bytes)(EluMachine *m, const uint8_t *data, size_t len, EluValue *out);
+    int (*borrow_bytes)(const EluMachine *m, EluValue val, const uint8_t **out_ptr, size_t *out_len);
+    uint32_t (*vec_u8_ty)(void *rt);
+    int (*register_handle)(EluMachine *m, void *ptr, void (*close_fn)(void *), uint8_t tag, uint64_t *out_handle);
+    void *(*get_handle)(EluMachine *m, uint64_t handle, uint8_t tag);
+    int (*close_handle)(EluMachine *m, uint64_t handle);
+    uint32_t (*intern_vec)(void *rt, uint32_t elem_ty);
+    uint32_t (*intern_opt)(void *rt, uint32_t inner_ty);
+    uint32_t (*intern_node)(void *rt, const char *const *names, const uint32_t *tys, size_t count);
+    int (*alloc_node)(EluMachine *m, uint32_t node_ty, const EluValue *vals, size_t count, EluValue *out);
+    int (*alloc_vec_ref)(EluMachine *m, uint32_t vec_ty, const EluValue *vals, size_t count, EluValue *out);
+} EluExtHost;
+
+typedef bool (*EluExtInitFn)(const EluExtHost *host);
 
 #ifdef __cplusplus
 }

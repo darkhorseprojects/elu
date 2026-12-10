@@ -21,7 +21,6 @@ const fp_op = [_]u8{ 0x58, 0x5c, 0x59, 0x5e, 0, 0, 0 };
 pub const Emitter = struct {
     buf: std.ArrayList(u8) = .empty,
     gpa: std.mem.Allocator,
-
     pub fn init(gpa: std.mem.Allocator) Emitter {
         return .{ .gpa = gpa };
     }
@@ -125,14 +124,14 @@ pub const Emitter = struct {
         try self.emit(&.{0xc3});
     }
     pub fn mem(self: *Emitter, store: bool, fp: bool, reg: u8, base: ?u8, idx: u16) !void {
-        const base_hw: u4 = if (base) |b| gpr(b) else 14;
+        const bh: u4 = if (base) |b| gpr(b) else 14;
         const disp: i32 = @intCast((if (base != null) idx + 2 else idx) * 8);
-        if (!fp) return self.memOp(0, true, if (store) 0x89 else 0x8b, gpr(reg), base_hw, disp);
+        if (!fp) return self.memOp(0, true, if (store) 0x89 else 0x8b, gpr(reg), bh, disp);
         if (store) {
             try self.movXG(false, xmm(reg), 0);
-            try self.memOp(0, true, 0x89, 0, base_hw, disp);
+            try self.memOp(0, true, 0x89, 0, bh, disp);
         } else {
-            try self.memOp(0, true, 0x8b, 0, base_hw, disp);
+            try self.memOp(0, true, 0x8b, 0, bh, disp);
             try self.movXG(true, xmm(reg), 0);
         }
     }
