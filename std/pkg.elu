@@ -5,7 +5,7 @@
 :load-manifest [lambda [path text]
   [let h [spawn [[fs :read] path] nil 100000 1048576]]
   [let r [step h 100000]]
-  [case [r :status] [:done [cast [r :val] Manifest]] [else [fail :bad-manifest]]]
+  [match [r :status] :done [cast [r :val] Manifest] else [fail :bad-manifest]]
   Manifest]
 :pack [lambda [manifest-path text out-path text]
   [let data [[fs :read] manifest-path]]

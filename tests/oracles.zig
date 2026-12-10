@@ -33,7 +33,7 @@ test "oracle 1: ownership, acyclicity, zero-leak unwind, and ELUG v1 round-trips
 
     // 1a. Normal allocation, clone, closures, and deep recursion release cleanly on close
     const v1 = try runDone(&rt,
-        \\[let v [vec [cast 8 u64] "hi" text]]
+        \\[let v [repeat 8 "hi" text]]
         \\[let v2 [clone v]]
         \\[put v2 [cast 0 u64] "bye"]
         \\[let f [lambda [x i64] [+ x [cast [len v2] i64]] i64]]
@@ -43,24 +43,24 @@ test "oracle 1: ownership, acyclicity, zero-leak unwind, and ELUG v1 round-trips
 
     // 1b. Acyclicity guard rejects self-cycle via put and copy on [vec any]
     const r_put = try runFail(&rt,
-        \\[let v [vec [cast 1 u64] [cast 0 any] any]]
+        \\[let v [repeat 1 [cast 0 any] any]]
         \\[put v [cast 0 u64] [cast v any]]
     , std_budget);
     try testing.expectEqualStrings("InvalidReference", r_put);
 
     const r_copy = try runFail(&rt,
-        \\[let a [vec [cast 1 u64] [cast 0 any] any]]
-        \\[let b [vec [cast 1 u64] [cast a any] any]]
+        \\[let a [repeat 1 [cast 0 any] any]]
+        \\[let b [repeat 1 [cast a any] any]]
         \\[copy a [cast 0 u64] b [cast 0 u64] [cast 1 u64]]
     , std_budget);
     try testing.expectEqualStrings("InvalidReference", r_copy);
 
     // 1c. All failure paths unwind live frames/heap objects with zero leaks (Machine.close asserts pool.used == 0)
     try testing.expectEqualStrings("boom", try runFail(&rt, "[let s \"live\"] [fail :boom]", std_budget));
-    try testing.expectEqualStrings("DivByZero", try runFail(&rt, "[let v [vec [cast 4 u64] \"x\" text]] [/ 1 0]", std_budget));
-    try testing.expectEqualStrings("OutOfBounds", try runFail(&rt, "[let v [vec [cast 2 u64] \"x\" text]] [v [cast 5 u64]]", std_budget));
+    try testing.expectEqualStrings("DivByZero", try runFail(&rt, "[let v [repeat 4 \"x\" text]] [/ 1 0]", std_budget));
+    try testing.expectEqualStrings("OutOfBounds", try runFail(&rt, "[let v [repeat 2 \"x\" text]] [v [cast 5 u64]]", std_budget));
     try testing.expectEqualStrings("fuel exhausted", try runFail(&rt, "[let f [lambda [n i64] [if [= n 0] 0 [f [- n 1]]] i64]] [f 100000]", .{ .fuel = 500, .bytes = 1024 * 1024 }));
-    try testing.expectEqualStrings("MemoryExhausted", try runFail(&rt, "[vec [cast 100000 u64] 0 i64]", .{ .fuel = 500_000, .bytes = 64 * 1024 }));
+    try testing.expectEqualStrings("MemoryExhausted", try runFail(&rt, "[repeat 100000 0 i64]", .{ .fuel = 500_000, .bytes = 64 * 1024 }));
 
     // 1d. Child spawn/step (both done and failed) + ELUG v1 value & machine checkpoints
     const v_child = try runDone(&rt,
@@ -106,11 +106,11 @@ test "oracle 2: sequential vs parallel equivalence (N-way, aliasing, error order
         // Recursive 2-way fib(20) = 6765
         "[let fib [lambda [n i64] [if [< n 2] n [+ [fib [- n 1]] [fib [- n 2]]]] i64]] [fib 20]",
         // Allocating pure siblings sharing non-moving atomic-RC Pool
-        "[let mk [lambda [n i64] [let v [vec [cast 32 u64] n i64]] [cast [len v] i64] i64]] [+ [+ [mk 1] [mk 2]] [+ [mk 3] [mk 4]]]",
+        "[let mk [lambda [n i64] [let v [repeat 32 n i64]] [cast [len v] i64] i64]] [+ [+ [mk 1] [mk 2]] [+ [mk 3] [mk 4]]]",
         // 4-way multi-arg parallel call
         "[let f [lambda [a i64 b i64 c i64 d i64] [+ [+ a b] [+ c d]] i64]] [let g [lambda [x i64] [* x x] i64]] [f [g 3] [g 4] [g 5] [g 6]]",
         // Aliased vector mutation MUST stay sequential and preserve exact write order
-        "[let bump [lambda [v [vec i64] x i64] [put v [cast 0 u64] [+ [v [cast 0 u64]] x]] [v [cast 0 u64]] i64]] [let v [vec [cast 1 u64] 10 i64]] [+ [bump v 5] [bump v 20]]",
+        "[let bump [lambda [v [list i64] x i64] [put v [cast 0 u64] [+ [v [cast 0 u64]] x]] [v [cast 0 u64]] i64]] [let v [repeat 1 10 i64]] [+ [bump v 5] [bump v 20]]",
         // Deterministic left-to-right error precedence under parallel siblings
         "[let e1 [lambda [x i64] [fail :left-err] i64]] [let e2 [lambda [x i64] [fail :right-err] i64]] [+ [e1 1] [e2 2]]",
     };
@@ -226,4 +226,105 @@ test "oracle 4: 1-arg pkg import and compile-time type exports" {
     const v = try runDone(&rt, src, .{ .fuel = 100_000, .bytes = 1 << 20 });
     try testing.expect(ctx.seen_pkg);
     try testing.expectEqual(@as(i64, 42), @as(i64, @bitCast(v.bits)));
+}
+
+test "oracle 5: iterative deep-chain RC release and u32 RC saturation pin" {
+    var rt = try elu.Runtime.init(testing.allocator);
+    defer rt.deinit();
+
+    // 5a. Build a 5,000-node nested chain via [node :next cur] and drop cleanly with zero stack overflow & pool.used == 0
+    const v = try runDone(&rt,
+        \\[let build [lambda [n i64 acc any]
+        \\  [if [<= n 0] acc [build [- n 1] [cast [node :v n :next acc] any]]]
+        \\  any]]
+        \\[let chain [build 5000 [cast nil any]]]
+        \\42
+    , .{ .fuel = 500_000, .bytes = 8 << 20 });
+    try testing.expectEqual(@as(i64, 42), @as(i64, @bitCast(v.bits)));
+
+    // 5b. RC saturation pin: maxInt(u32) never wraps on retain or decrements on release
+    var pool: elu.Pool = .{ .gpa = testing.allocator };
+    const h = try pool.alloc(elu.ty.TEXT, 2, 2, 4096);
+    h.rc = std.math.maxInt(u32);
+    elu.Pool.retain(@intFromPtr(h));
+    try testing.expectEqual(std.math.maxInt(u32), h.rc);
+    pool.release(&rt.types, @intFromPtr(h));
+    try testing.expectEqual(std.math.maxInt(u32), h.rc);
+    // Clean up pinned test object directly
+    pool.freeRaw(@intFromPtr(h));
+    try testing.expectEqual(@as(u64, 0), pool.used.load(.acquire));
+}
+
+// ORACLE 6: New Elu v2 primitives (union/match, try, flat if, list/repeat, logic/str, ELUG v1 union round-trip)
+test "oracle6: union, match, try, flat if, list, repeat, logic, str, and ELUG v1 unions" {
+    const std_budget: elu.Allowance = .{ .fuel = 500_000, .bytes = 2 * 1024 * 1024 };
+    var rt = try elu.Runtime.init(testing.allocator);
+    defer rt.deinit();
+
+    // 6a. Union construct (explicit + inferred) & exhaustive match + equality
+    try testing.expectEqual(@as(u64, 42), (try runDone(&rt,
+        \\[type Val [union :null void :int i64 :text text]]
+        \\[let eval [lambda [v Val]
+        \\  [match v
+        \\    [:null]   0
+        \\    [:int n]  [+ n 1]
+        \\    [:text s] [cast [len s] i64]]
+        \\  i64]]
+        \\[let a [Val :int 41]]
+        \\[let b [Val :text "hello"]]
+        \\[let c [Val :null]]
+        \\[if [and [= a [Val :int 41]] [!= a b] [not [= a c]]] [eval a] -1]
+    , std_budget)).bits);
+
+    // 6b. Flat multi-clause if + >, >=, !=, or (bool + ?T default), str
+    try testing.expectEqual(@as(u64, 1), (try runDone(&rt,
+        \\[let sign [lambda [x i64]
+        \\  [if
+        \\    [< x 0] -1
+        \\    [> x 0] 1
+        \\    0]
+        \\  i64]]
+        \\[let opt [[lambda [] [if true nil "x"] ?text]]]
+        \\[let s [str "a" "-" [or opt "b"] "-" "c"]]
+        \\[if [and [= [sign 9] 1] [= [sign -3] -1] [= [sign 0] 0] [>= 5 5] [= s "a-b-c"]] 1 0]
+    , std_budget)).bits);
+
+    // 6c. try (both [let x opt] and bool guard, plus 1-arg nil shorthand)
+    try testing.expectEqual(@as(u64, 15), (try runDone(&rt,
+        \\[let parse [lambda [x ?i64 y ?i64]
+        \\  [try [let a x]]
+        \\  [try [let b y]]
+        \\  [try [> a 0]]
+        \\  [+ a b]
+        \\  ?i64]]
+        \\[or [parse 10 5] 0]
+    , std_budget)).bits);
+    try testing.expectEqual(@as(u64, 99), (try runDone(&rt,
+        \\[let parse [lambda [x ?i64 y ?i64]
+        \\  [try [let a x]]
+        \\  [try [> a 0] nil]
+        \\  [try [let b y]]
+        \\  [+ a b]
+        \\  ?i64]]
+        \\[or [parse -1 5] 99]
+    , std_budget)).bits);
+
+    // 6d. list literal, empty [list T], repeat (2-arg & 3-arg), inferred union elements
+    try testing.expectEqual(@as(u64, 30), (try runDone(&rt,
+        \\[type Val [union :null void :int i64]]
+        \\[let xs [list [Val :int 10] [:int 20] [:null]]]
+        \\[let em [list Val]]
+        \\[let rep [repeat 4 7]]
+        \\[let sum [match [xs 0] [:int a] a else 0]]
+        \\[let sum2 [match [xs 1] [:int b] b else 0]]
+        \\[if [and [= [len em] 0] [= [len rep] 4] [= [rep 3] 7]] [+ sum sum2] 0]
+    , std_budget)).bits);
+
+    // 6e. ELUG v1 union round-trip (with ref payload) + RC cleanup
+    try testing.expectEqual(@as(u64, 5), (try runDone(&rt,
+        \\[type Val [union :null void :text text]]
+        \\[let raw [view [Val :text "hello"]]]
+        \\[let v2 [restore raw Val]]
+        \\[match v2 [:text s] [cast [len s] i64] [:null] 0]
+    , std_budget)).bits);
 }

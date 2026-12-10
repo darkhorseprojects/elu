@@ -11,7 +11,7 @@ const Fn = emit.Fn;
 const Machine = elu.Machine;
 const Value = elu.Value;
 
-pub const OpTag = enum(u8) { bin, bytes, load_cap, load_self, closure, cast, opt_wrap, node_dyn, node_fix, get, set, copy, clone, vector, retain_mov, field_get, field_set, tail_prep, call, par_group, spawn, step, view, restore, fail };
+pub const OpTag = enum(u8) { bin, bytes, str_cat, load_cap, load_self, closure, cast, opt_wrap, node_dyn, node_fix, get, set, copy, clone, vector, retain_mov, field_get, field_set, tail_prep, call, par_group, spawn, step, view, restore, fail };
 pub const ParGroupSpec = struct { callees: []const u16, arg_lists: []const []const u16, dsts: []const u16 };
 
 pub fn packInt(d: ty.Desc, v: i128) !u64 {
@@ -116,6 +116,12 @@ fn evalBin(types: *const ty.Table, op: emit.Op, t: TypeId, a: u64, b: u64) !u64 
             else => error.TypeMismatch,
         };
     }
+    if (op == .eq and d.kind == .@"union") {
+        const ha = Pool.hdr(a);
+        const hb = Pool.hdr(b);
+        if (ha.length != hb.length or ha.length >= d.fields.len) return 0;
+        return evalBin(types, .eq, d.fields[ha.length].ty, Pool.slots(a)[0], Pool.slots(b)[0]);
+    }
     if (op == .eq) return @intFromBool(a == b);
     if (d.kind != .int) return error.TypeMismatch;
     if (op == .lt or op == .le) {
@@ -154,12 +160,7 @@ fn evalCast(m: *Machine, st: TypeId, dt: TypeId, raw: u64) !u64 {
         if (types.isRef(st)) Pool.retain(raw);
         return raw;
     }
-    if (dt == ty.ANY) {
-        const h = try m.allocObj(ty.ANY, st, 8);
-        if (types.isRef(st)) Pool.retain(raw);
-        Pool.slots(@intFromPtr(h))[0] = raw;
-        return @intFromPtr(h);
-    }
+    if (dt == ty.ANY) return m.allocBox(ty.ANY, st, st, raw);
     if (st == ty.ANY) {
         const h = Pool.hdr(raw);
         if (h.length != dt) return error.TypeMismatch;
@@ -193,13 +194,13 @@ fn boxAnyConsume(m: *Machine, v: Value) !u64 {
     return evalCast(m, v.ty, ty.ANY, v.bits);
 }
 
-const ParTaskRes = struct { val: Value = .{ .ty = ty.UNIT, .bits = 0 }, fail_reason: ?[]const u8 = null, fuel_left: u64 = 0, fuel_used: u64 = 0 };
+const ParTaskRes = struct { val: Value = .{ .ty = ty.UNIT, .bits = 0 }, fail_reason: ?[]const u8 = null, fuel_left: u64 = 0, fuel_spent: u64 = 0 };
 fn runParTask(parent: *Machine, callee: u64, args: []const Value, fuel: u64, out: *ParTaskRes) void {
     var wm: Machine = .{ .rt = parent.rt, .budget = .{ .backing = parent.rt.gpa, .ctx = undefined, .avail_fn = Machine.availBytes }, .pool = .{ .gpa = parent.rt.gpa }, .allowance = parent.allowance, .fuel = fuel, .grants = 0, .shared_pool = parent.activePool(), .par_depth = parent.par_depth + 1 };
     wm.budget.ctx = @ptrCast(&wm);
     defer {
         out.fuel_left = wm.fuel;
-        out.fuel_used = wm.fuel_used;
+        out.fuel_spent = fuel -| wm.fuel;
         wm.state = .ready;
         wm.deinit();
     }
@@ -276,8 +277,7 @@ fn execParGroup(m: *Machine, dst: u16, spec: *const ParGroupSpec) !u32 {
     }
     for (0..k) |i| {
         m.fuel += res[i].fuel_left;
-        m.fuel_used += res[i].fuel_used;
-        if (m.cur_slice) |sl| sl.quantum_left -|= res[i].fuel_used;
+        if (m.cur_slice) |sl| sl.quantum_left -|= res[i].fuel_spent;
     }
     if (m.cur_slice) |sl| sl.sync(m.fuel);
     for (0..k) |i| if (res[i].fail_reason) |r| {
@@ -372,6 +372,23 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
         },
         .bin => try evalBin(types, @fromBackingInt(@as(u8, @truncate(b))), fr.func.slots[a], s[a], s[x]),
         .bytes => try m.allocBytes(@intCast(x), @as([*]const u8, @ptrFromInt(b))[0..@intCast(c)]),
+        .str_cat => blk: {
+            const parts: [*]const u16 = @ptrFromInt(b);
+            var total: usize = 0;
+            for (0..x) |i| total += Pool.hdr(s[parts[i]]).length;
+            if (total > std.math.maxInt(u32)) return error.MemoryExhausted;
+            const h = try m.allocObj(ty.TEXT, @intCast(total), total);
+            const dst_p = Pool.payload(h);
+            var off: usize = 0;
+            for (0..x) |i| {
+                const bs = Pool.bytes(s[parts[i]]);
+                if (bs.len > 0) {
+                    @memcpy(dst_p[off .. off + bs.len], bs);
+                    off += bs.len;
+                }
+            }
+            break :blk @intFromPtr(h);
+        },
         .load_cap => blk: {
             const v = Pool.slots(fr.closure)[1 + a];
             if (types.isRef(fr.func.slots[dst])) Pool.retain(v);
@@ -394,12 +411,7 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
         },
         .cast => if (x != 0) ty.normScalar(types.get(@intCast(b)), s[a]) else try evalCast(m, fr.func.slots[a], @intCast(b), s[a]),
         .clone => try cloneVal(m, fr.func.slots[a], s[a], 0),
-        .opt_wrap => blk: {
-            const h = try m.allocObj(@intCast(b), 1, 8);
-            if (types.isRef(fr.func.slots[a])) Pool.retain(s[a]);
-            Pool.slots(@intFromPtr(h))[0] = s[a];
-            break :blk @intFromPtr(h);
-        },
+        .opt_wrap => try m.allocBox(@intCast(b), if (types.get(@intCast(b)).kind == .@"union") x else 1, fr.func.slots[a], s[a]),
         .node_dyn => blk: {
             if (s[a] > std.math.maxInt(u32)) return error.MemoryExhausted;
             const count: u32 = @intCast(s[a]);

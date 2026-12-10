@@ -29,6 +29,11 @@ pub const ExtHost = extern struct {
     intern_opt: *const fn (*elu.Runtime, u32) callconv(.c) u32,
     intern_node: *const fn (*elu.Runtime, ?[*]const [*:0]const u8, ?[*]const u32, usize) callconv(.c) u32,
     alloc_slots: *const fn (*elu.Machine, u32, ?[*]const CValue, usize, *CValue) callconv(.c) c_int,
+    borrow_slots: *const fn (?*const elu.Machine, CValue, ?*[*]const u64, ?*usize) callconv(.c) c_int,
+    intern_sym: *const fn (?*elu.Runtime, ?[*]const u8, usize) callconv(.c) u64,
+    intern_union: *const fn (*elu.Runtime, ?[*]const [*:0]const u8, ?[*]const u32, usize) callconv(.c) u32,
+    alloc_union: *const fn (*elu.Machine, u32, u32, CValue, *CValue) callconv(.c) c_int,
+    borrow_union: *const fn (?*const elu.Machine, CValue, ?*u32, ?*CValue) callconv(.c) c_int,
 };
 
 pub const HostTramp = struct {
@@ -42,6 +47,13 @@ pub const HostTramp = struct {
     }
     pub fn call(p: *anyopaque, m: *elu.Machine, args: []const elu.Value) anyerror!elu.Value {
         const self: *HostTramp = @ptrCast(@alignCast(p));
+        const ext_mark = m.ext_refs.items.len;
+        defer {
+            const pool = m.activePool();
+            while (m.ext_refs.items.len > ext_mark) {
+                pool.release(&m.rt.types, m.ext_refs.pop().?);
+            }
+        }
         var out: CValue = .{ .ty = ty.UNIT, .bits = 0 };
         if (self.cb(self.user_ctx, m, if (args.len > 0) args.ptr else null, args.len, &out) != 0) return error.HostCallbackFailed;
         try m.validateValue(out, m.rt.types.get(m.rt.hosts.items[m.state.yield.host_id].sig).inner);
@@ -72,10 +84,15 @@ fn regHostImpl(rt: *elu.Runtime, name_z: [*:0]const u8, param_tys: ?[*]const u32
     const tramp = try c_alloc.create(HostTramp);
     tramp.* = .{ .cb = cb, .user_ctx = user_ctx, .name = name_dup };
     errdefer c_alloc.destroy(tramp);
+    {
+        rt.lockMeta();
+        defer rt.unlockMeta();
+        try rt.cleanups.ensureUnusedCapacity(rt.gpa, 1);
+    }
     const hid = try rt.registerAuthority(name_dup, sig, HostTramp.call, @ptrCast(tramp));
     rt.lockMeta();
     defer rt.unlockMeta();
-    rt.cleanups.append(rt.gpa, .{ .ptr = @ptrCast(tramp), .free_fn = HostTramp.freeRaw }) catch {};
+    rt.cleanups.appendAssumeCapacity(.{ .ptr = @ptrCast(tramp), .free_fn = HostTramp.freeRaw });
     return hid;
 }
 
@@ -103,28 +120,96 @@ fn extInternVec(rt: *elu.Runtime, elem: u32) callconv(.c) u32 {
 fn extInternOpt(rt: *elu.Runtime, inner: u32) callconv(.c) u32 {
     return if (inner < rt.types.count()) rt.types.internOpt(inner) catch 0 else 0;
 }
-fn extInternNode(rt: *elu.Runtime, names: ?[*]const [*:0]const u8, tys: ?[*]const u32, count: usize) callconv(.c) u32 {
+fn internFields(rt: *elu.Runtime, kind: ty.Kind, names: ?[*]const [*:0]const u8, tys: ?[*]const u32, count: usize, req_names: bool) u32 {
+    if (req_names and (count == 0 or names == null)) return 0;
     const ts = tys orelse if (count == 0) undefined else return 0;
     const fs = c_alloc.alloc(ty.Field, count) catch return 0;
     defer c_alloc.free(fs);
     for (0..count) |i| {
         if (ts[i] >= rt.types.count()) return 0;
-        fs[i] = .{ .name = if (names) |ns| std.mem.span(ns[i]) else "", .ty = ts[i] };
+        const nm = if (names) |ns| std.mem.span(ns[i]) else "";
+        if (req_names and nm.len == 0) return 0;
+        fs[i] = .{ .name = nm, .ty = ts[i] };
     }
-    return rt.types.intern(.node, fs, ty.UNIT) catch 0;
+    return rt.types.intern(kind, fs, ty.UNIT) catch 0;
+}
+fn liveHdr(m: ?*const elu.Machine, val: CValue) ?struct { *const elu.Machine, *elu.mem.ObjHeader } {
+    const mp = m orelse return null;
+    if (val.ty >= mp.rt.types.count() or !elu.Pool.isLive(val.bits)) return null;
+    const h = elu.Pool.hdr(val.bits);
+    return if (h.ty == val.ty) .{ mp, h } else null;
+}
+fn extInternNode(rt: *elu.Runtime, names: ?[*]const [*:0]const u8, tys: ?[*]const u32, count: usize) callconv(.c) u32 {
+    return internFields(rt, .node, names, tys, count, false);
 }
 fn extAllocSlots(m: *elu.Machine, nty: u32, vals: ?[*]const CValue, count: usize, out: *CValue) callconv(.c) c_int {
     if (count > 0 and vals == null) return -1;
-    const vs: []const CValue = if (count > 0) vals.?[0..count] else &.{};
-    return retRef(m, .{ .ty = nty, .bits = m.allocSlots(nty, vs) catch return -1 }, out);
+    return retRef(m, .{ .ty = nty, .bits = m.allocSlots(nty, if (count > 0) vals.?[0..count] else &.{}) catch return -1 }, out);
+}
+fn extBorrowSlots(m: ?*const elu.Machine, val: CValue, out_slots: ?*[*]const u64, out_len: ?*usize) callconv(.c) c_int {
+    const mp, const h = liveHdr(m, val) orelse return -1;
+    if (!mp.rt.types.isRecord(val.ty) and !mp.rt.types.isVec(val.ty)) return -1;
+    if (out_slots) |p| p.* = elu.Pool.slots(val.bits);
+    if (out_len) |l| l.* = h.length;
+    return 0;
+}
+fn extInternSym(rt: ?*elu.Runtime, ptr: ?[*]const u8, len: usize) callconv(.c) u64 {
+    const r = rt orelse return 0;
+    return r.internSymbol(if (len == 0) "" else (ptr orelse return 0)[0..len]) catch 0;
+}
+fn extInternUnion(rt: *elu.Runtime, names: ?[*]const [*:0]const u8, tys: ?[*]const u32, count: usize) callconv(.c) u32 {
+    return internFields(rt, .@"union", names, tys, count, true);
+}
+fn extAllocUnion(m: *elu.Machine, uty: u32, tag: u32, val: CValue, out: *CValue) callconv(.c) c_int {
+    return retRef(m, .{ .ty = uty, .bits = m.allocUnion(uty, tag, val) catch return -1 }, out);
+}
+fn extBorrowUnion(m: ?*const elu.Machine, val: CValue, out_tag: ?*u32, out_val: ?*CValue) callconv(.c) c_int {
+    const mp, const h = liveHdr(m, val) orelse return -1;
+    const d = mp.rt.types.get(val.ty);
+    if (d.kind != .@"union" or h.length >= d.fields.len) return -1;
+    if (out_tag) |t| t.* = h.length;
+    if (out_val) |v| v.* = .{ .ty = d.fields[h.length].ty, .bits = elu.Pool.slots(val.bits)[0] };
+    return 0;
 }
 
+const LoadedLib = struct {
+    lib: std.DynLib,
+    fn freeRaw(p: *anyopaque) void {
+        const self: *LoadedLib = @ptrCast(@alignCast(p));
+        self.lib.close();
+        c_alloc.destroy(self);
+    }
+};
+
 pub fn loadExtension(rt: *elu.Runtime, path: []const u8) !void {
-    var lib = try std.DynLib.open(path);
-    errdefer lib.close();
-    const init_fn = lib.lookup(*const fn (*const ExtHost) callconv(.c) bool, "elu_ext_init") orelse return error.MissingExtInit;
-    const h: ExtHost = .{ .rt = rt, .register_host = elu_register_host, .alloc_text = elu_alloc_text, .alloc_bytes = extAllocBytes, .borrow_bytes = elu_borrow_text, .register_handle = extRegHandle, .get_handle = extGetHandle, .close_handle = extCloseHandle, .intern_vec = extInternVec, .intern_opt = extInternOpt, .intern_node = extInternNode, .alloc_slots = extAllocSlots };
+    const holder = try c_alloc.create(LoadedLib);
+    errdefer c_alloc.destroy(holder);
+    holder.* = .{ .lib = try std.DynLib.open(path) };
+    errdefer holder.lib.close();
+    const init_fn = holder.lib.lookup(*const fn (*const ExtHost) callconv(.c) bool, "elu_ext_init") orelse return error.MissingExtInit;
+    const h: ExtHost = .{
+        .rt = rt,
+        .register_host = elu_register_host,
+        .alloc_text = elu_alloc_text,
+        .alloc_bytes = extAllocBytes,
+        .borrow_bytes = elu_borrow_text,
+        .register_handle = extRegHandle,
+        .get_handle = extGetHandle,
+        .close_handle = extCloseHandle,
+        .intern_vec = extInternVec,
+        .intern_opt = extInternOpt,
+        .intern_node = extInternNode,
+        .alloc_slots = extAllocSlots,
+        .borrow_slots = extBorrowSlots,
+        .intern_sym = extInternSym,
+        .intern_union = extInternUnion,
+        .alloc_union = extAllocUnion,
+        .borrow_union = extBorrowUnion,
+    };
     if (!init_fn(&h)) return error.ExtInitFailed;
+    rt.lockMeta();
+    defer rt.unlockMeta();
+    try rt.cleanups.append(rt.gpa, .{ .ptr = @ptrCast(holder), .free_fn = LoadedLib.freeRaw });
 }
 
 export fn elu_runtime_new() ?*elu.Runtime {

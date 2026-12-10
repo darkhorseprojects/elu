@@ -97,7 +97,7 @@ fn readTypes(rt: *elu.Runtime, alloc: std.mem.Allocator, rd: *Reader, ntypes: u3
         const tw = try rd.val(TypeWord);
         const inn_i = try rd.val(u32);
         const nf = try rd.val(u32);
-        if (nf > 4096 or tw.kind > @backingInt(ty.Kind.opt)) return error.MalformedGraph;
+        if (nf > 4096 or tw.kind > @backingInt(ty.Kind.@"union")) return error.MalformedGraph;
         const kind: ty.Kind = @fromBackingInt(tw.kind);
         if (kind == .handle) return error.MalformedGraph;
         const inner: TypeId = if ((kind == .node and nf == 0) or kind == .fn_type or kind == .opt) blk: {
@@ -117,6 +117,7 @@ fn readTypes(rt: *elu.Runtime, alloc: std.mem.Allocator, rd: *Reader, ntypes: u3
             .int => try rt.types.internInt(tw.signed, tw.bits),
             .float => if (tw.bits == 32) ty.F32 else if (tw.bits == 64) ty.F64 else return error.MalformedGraph,
             .opt => try rt.types.internOpt(inner),
+            .@"union" => if (nf > 0) try rt.types.intern(.@"union", fs, 0) else return error.MalformedGraph,
             .node => if (nf == 0) try rt.types.internNode(inner) else try rt.types.intern(.node, fs, 0),
             .fn_type => try rt.types.intern(.fn_type, fs, inner),
             .handle => unreachable,
@@ -357,7 +358,7 @@ fn decodeCommon(m: *Machine, alloc: std.mem.Allocator, rd: *Reader, hdr: Hdr) !D
         if (ti >= tmap.len) return error.MalformedGraph;
         const oty = tmap[ti];
         const od = types.get(oty);
-        if (!types.isRef(oty) or (od.kind == .opt and (!types.isBoxedOpt(oty) or len != 1)) or (types.isRecord(oty) and len != od.fields.len) or (od.kind == .any and (len >= tmap.len or tmap[len] == ty.NEVER))) return error.MalformedGraph;
+        if (!types.isRef(oty) or (od.kind == .opt and (!types.isBoxedOpt(oty) or len != 1)) or (types.isRecord(oty) and len != od.fields.len) or (od.kind == .@"union" and len >= od.fields.len) or (od.kind == .any and (len >= tmap.len or tmap[len] == ty.NEVER))) return error.MalformedGraph;
         const real_len: u32 = if (od.kind == .any) tmap[len] else len;
         if (pay.len != types.payloadLen(oty, real_len) or (oty == ty.TEXT and !std.unicode.utf8ValidateSlice(pay))) return error.MalformedGraph;
         if (types.isVec(oty) and od.inner == ty.BOOL and pay.len > 0) {

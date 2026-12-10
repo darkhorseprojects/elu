@@ -261,7 +261,7 @@ pub const Builder = struct {
     }
     pub fn emitMov(self: *Builder, dst: u16, src: u16) !void {
         if (dst == src) return;
-        if (self.types.isRef(self.slotTy(dst))) return self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.retain_mov, dst, src, 0), 0, 0, 1, false);
+        if (self.types.isRef(self.slotTy(dst))) return self.emitOp(.retain_mov, dst, src, 0, 0, 0, false);
         self.span_cost += 1;
         const fp = self.slotTy(dst) == ty.F64;
         try self.storeVal(fp, dst, try self.loadVal(fp, src, TMP0));
@@ -274,7 +274,7 @@ pub const Builder = struct {
         const ra = try self.loadVal(fp, a, TMP0);
         const dr = self.dstReg(dst);
         if (fp) try self.em.fpAlu(op, dr, ra, try self.loadVal(true, b, TMP1)) else {
-            if (op != .mul) if (self.imm31(b)) |im| try self.em.aluImm(op, dr, ra, im) else try self.em.alu(op, dr, ra, try self.loadVal(false, b, TMP1)) else try self.em.alu(op, dr, ra, try self.loadVal(false, b, TMP1));
+            if (op != .mul and self.imm31(b) != null) try self.em.aluImm(op, dr, ra, self.imm31(b).?) else try self.em.alu(op, dr, ra, try self.loadVal(false, b, TMP1));
             const dd = self.types.get(t);
             if (dd.kind == .int and dd.bits < 64) try self.em.narrow(dr, dd.bits, dd.signed);
         }
@@ -296,10 +296,10 @@ pub const Builder = struct {
         try self.storeVal(false, dst, self.dstReg(dst));
         return dst;
     }
-    pub fn emitFastCmpBr(self: *Builder, op: Op, a: u16, b: u16) !usize {
+    pub fn emitFastCmpBr(self: *Builder, op: Op, a: u16, b: u16, invert: bool) !usize {
         const cc = try self.emitCmpCond(op, a, b);
         self.span_cost += 1;
-        return self.em.jcc(cc.invert());
+        return self.em.jcc(if (invert) cc else cc.invert());
     }
     pub fn emitLen(self: *Builder, obj: u16) !u16 {
         self.span_cost += 1;
@@ -311,7 +311,7 @@ pub const Builder = struct {
     pub fn emitFieldGet(self: *Builder, obj: u16, fi: u16, ft: TypeId) !u16 {
         const dst = try self.allocSlot(ft);
         if (self.types.isRef(ft)) {
-            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.field_get, dst, obj, fi), 0, 0, 1, false);
+            try self.emitOp(.field_get, dst, obj, fi, 0, 0, false);
             return dst;
         }
         self.span_cost += 1;
@@ -322,7 +322,7 @@ pub const Builder = struct {
     }
     pub fn emitFieldSet(self: *Builder, obj: u16, fi: u16, val: u16) !u16 {
         if (self.types.isRef(self.slotTy(val))) {
-            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.field_set, obj, fi, val), 0, 0, 1, false);
+            try self.emitOp(.field_set, obj, fi, val, 0, 0, false);
             return obj;
         }
         self.span_cost += 1;
@@ -336,7 +336,7 @@ pub const Builder = struct {
     }
     pub fn emitTailSelf(self: *Builder, args: []const u16) !void {
         if (self.has_refs) {
-            try self.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.tail_prep, 0, @intCast(args.len), 0), if (args.len > 0) @intFromPtr((try self.arena.dupe(u16, args)).ptr) else 0, 0, 1, false);
+            try self.emitOp(.tail_prep, 0, @intCast(args.len), 0, if (args.len > 0) @intFromPtr((try self.arena.dupe(u16, args)).ptr) else 0, 0, false);
         } else {
             var conflict = false;
             for (args, 0..) |ai, i| if (ai != i) for (args[i + 1 ..]) |aj| if (aj == i) {
@@ -359,10 +359,10 @@ pub const Builder = struct {
         const fp = self.slotTy(slot) == ty.F64;
         try self.em.retOk(try self.loadVal(fp, slot, TMP0), fp);
     }
-    pub fn emitRtCall(self: *Builder, fn_ptr: usize, a: u64, b: u64, c: u64, cost: u32, resumable: bool) !void {
-        try self.flushCost(cost, .yield);
+    pub fn emitOp(self: *Builder, tag: elu.OpTag, d: u16, a: u16, x: u16, b: u64, c: u64, resumable: bool) !void {
+        try self.flushCost(1, .yield);
         try self.syncRange(true, self.slots.items.len);
-        const ex = try self.em.callRt(fn_ptr, a, b, c);
+        const ex = try self.em.callRt(@intFromPtr(&elu.rtOp), elu.packOp(tag, d, a, x), b, c);
         try self.stubs.append(self.alloc, .{ .patch_off = ex, .off = @intCast(self.em.pos()), .kind = if (resumable) .cont else .exit });
         try self.syncRange(false, self.slots.items.len);
     }

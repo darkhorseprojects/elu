@@ -65,12 +65,12 @@ Packages are described by a root `pkg.elu` file (evaluated in a 0-grant sandboxe
 :version "0.1.0"
 :entry   "src/main.elu"
 :deps    [node
-  :sqlite [node :git "https://github.com/darkhorseprojects/elu-sqlite" :rev "6a0564cbe52977aed3d7dda62b9bc413bc203215"]
-  :pa     [node :git "https://github.com/darkhorseprojects/portable-agents" :rev "32dbcdc16313de005f42684740d63d7217845a9f"]
+  :sqlite [node :git "https://github.com/darkhorseprojects/elu-sqlite" :rev "515e63034ccb071ef9462002310916d694c4b781"]
+  :pa     [node :git "https://github.com/darkhorseprojects/portable-agents" :rev "48f714a1d1e1cd7243d2b4e5bd1ac8829d4b8451"]
 ]
 ```
 
-Import declared packages directly by name (`[import :sqlite]`, `[import :pa]`). Git dependencies are cached content-addressed under `$ELU_CACHE/p/<rev>/` (fallback `$XDG_CACHE_HOME/elu/p/<rev>/` or `~/.cache/elu/p/<rev>/`). When a dependency declares `:ext` (and optional `:build`), `elu` builds and dynamically loads its native extension automatically—no `--ext` CLI flag or `ELU_EXT` environment variable is needed.
+Import declared packages by name (`[import :pkg :sqlite]`, `[import :pkg :pa]`). Git dependencies are cached content-addressed under `$ELU_CACHE/p/<rev>/` (fallback `$XDG_CACHE_HOME/elu/p/<rev>/` or `~/.cache/elu/p/<rev>/`). When a dependency declares `:ext` (and optional `:build`), `elu` builds and dynamically loads its native extension automatically—no `--ext` CLI flag or `ELU_EXT` environment variable is needed.
 
 ## C Embedding API
 

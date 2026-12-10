@@ -27,10 +27,12 @@ pub const CompileOpts = struct {
 
 const TypeExport = struct { name: []const u8, ty: TypeId };
 const Res = struct { s: u16, t: TypeId, fn_meta: ?*const Fn = null, mod_types: []const TypeExport = &.{} };
-const bin_ops = std.StaticStringMap(emit.Op).initComptime(.{ .{ "+", .add }, .{ "-", .sub }, .{ "*", .mul }, .{ "/", .div }, .{ "%", .rem }, .{ "band", .band }, .{ "bor", .bor }, .{ "bxor", .bxor }, .{ "shl", .shl }, .{ "shr", .shr }, .{ "=", .eq }, .{ "<", .lt }, .{ "<=", .le } });
+const bin_ops = std.StaticStringMap(emit.Op).initComptime(.{ .{ "+", .add }, .{ "-", .sub }, .{ "*", .mul }, .{ "/", .div }, .{ "%", .rem }, .{ "band", .band }, .{ "bor", .bor }, .{ "bxor", .bxor }, .{ "shl", .shl }, .{ "shr", .shr } });
+const CmpSpec = struct { op: emit.Op = .eq, swap: bool = false, invert: bool = false };
+const cmp_ops = std.StaticStringMap(CmpSpec).initComptime(.{ .{ "=", CmpSpec{} }, .{ "!=", CmpSpec{ .invert = true } }, .{ "<", CmpSpec{ .op = .lt } }, .{ "<=", CmpSpec{ .op = .le } }, .{ ">", CmpSpec{ .op = .lt, .swap = true } }, .{ ">=", CmpSpec{ .op = .le, .swap = true } } });
 const prim_types = std.StaticStringMap(TypeId).initComptime(.{ .{ "void", ty.UNIT }, .{ "bool", ty.BOOL }, .{ "symbol", ty.SYMBOL }, .{ "text", ty.TEXT }, .{ "never", ty.NEVER }, .{ "any", ty.ANY }, .{ "f32", ty.F32 }, .{ "f64", ty.F64 }, .{ "handle", ty.HANDLE } });
-const Prim = enum { let, type, lambda, @"if", when, cond, case, import, cast, bits, vec, node, put, len, copy, clone, spawn, step, view, restore, fail };
-const Var = struct { name: []const u8, kind: union(enum) { slot: u16, type_val: TypeId }, pure_fn: bool = false, fn_mut: u32 = 0 };
+const Prim = enum { let, type, lambda, @"if", match, @"try", import, cast, bits, list, repeat, node, put, len, copy, clone, spawn, step, view, restore, fail, @"and", @"or", not, str };
+const Var = struct { name: []const u8, kind: union(enum) { slot: u16, type_val: TypeId }, pure_fn: bool = false, fn_mut: u32 = 0, mod_types: []const TypeExport = &.{} };
 const ModEntry = struct { origin: []const u8, f: *emit.Fn, types: []const TypeExport = &.{} };
 
 const CompCtx = struct {
@@ -88,36 +90,41 @@ const FnB = struct {
     }
     fn emitRt(self: *FnB, tag: elu.OpTag, rty: TypeId, a: u16, x: u16, bv: u64, cv: u64) !u16 {
         const dst = try self.b.allocSlot(rty);
-        const res = (tag == .call and cv == 0) or tag == .step;
-        try self.b.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(tag, dst, a, x), bv, cv, 1, res);
+        try self.b.emitOp(tag, dst, a, x, bv, cv, (tag == .call and cv == 0) or tag == .step);
         return dst;
     }
     fn emitBytes(self: *FnB, dt: TypeId, bs: []const u8) !u16 {
         return self.emitRt(.bytes, dt, 0, @intCast(dt), @intFromPtr(bs.ptr), bs.len);
     }
-    fn findVar(self: *const FnB, name: []const u8, want_type: bool) ?Var {
+    fn unwrapOpt(self: *FnB, opt_s: u16, inner: TypeId) !u16 {
+        if (self.ctx.rt.types.isBoxedOpt(self.b.slotTy(opt_s))) return self.b.emitFieldGet(opt_s, 0, inner);
+        const ns = try self.b.allocSlot(inner);
+        try self.b.emitMov(ns, opt_s);
+        return ns;
+    }
+    fn findVar(self: *const FnB, name: []const u8, mode: enum { local, up, type_up }) ?Var {
         var cur: ?*const FnB = self;
-        while (cur) |f| : (cur = if (want_type) f.parent else null) {
+        while (cur) |f| : (cur = if (mode == .local) null else f.parent) {
             var i = f.vars.items.len;
             while (i > 0) {
                 i -= 1;
-                if (std.mem.eql(u8, f.vars.items[i].name, name) and (!want_type or f.vars.items[i].kind == .type_val)) return f.vars.items[i];
+                if (std.mem.eql(u8, f.vars.items[i].name, name) and (mode != .type_up or f.vars.items[i].kind == .type_val)) return f.vars.items[i];
             }
         }
         return null;
     }
     fn lookup(self: *FnB, name: []const u8) !?Var {
-        if (self.findVar(name, false)) |v| return v;
+        if (self.findVar(name, .local)) |v| return v;
         if (self.self_name.len > 0 and std.mem.eql(u8, self.self_name, name)) return .{ .name = name, .kind = .{ .slot = try self.emitRt(.load_self, try self.selfSig(self.ret_ty), 0, 0, 0, 0) } };
         if (self.parent) |par| if (try par.lookup(name)) |pv| {
             if (pv.kind == .type_val) return pv;
             const psl = par.b.slots.items[pv.kind.slot];
-            if (psl.loc == .imm) return .{ .name = name, .kind = .{ .slot = try self.b.allocImm(psl.ty, psl.loc.imm) } };
+            if (psl.loc == .imm) return .{ .name = name, .kind = .{ .slot = try self.b.allocImm(psl.ty, psl.loc.imm) }, .mod_types = pv.mod_types };
             const ci: u16 = @intCast(std.mem.indexOfScalar(u16, self.caps.items, pv.kind.slot) orelse blk: {
                 try self.caps.append(self.arena(), pv.kind.slot);
                 break :blk self.caps.items.len - 1;
             });
-            return .{ .name = name, .kind = .{ .slot = try self.emitRt(.load_cap, psl.ty, ci, 0, 0, 0) }, .pure_fn = pv.pure_fn, .fn_mut = pv.fn_mut };
+            return .{ .name = name, .kind = .{ .slot = try self.emitRt(.load_cap, psl.ty, ci, 0, 0, 0) }, .pure_fn = pv.pure_fn, .fn_mut = pv.fn_mut, .mod_types = pv.mod_types };
         };
         return null;
     }
@@ -147,10 +154,9 @@ fn bodyHasHardEffect(nodes: []const Node) bool {
     };
     return false;
 }
-fn findVarUp(fb: *const FnB, name: []const u8) ?Var {
-    var cur: ?*const FnB = fb;
-    while (cur) |f| : (cur = f.parent) if (f.findVar(name, false)) |v| return v;
-    return null;
+fn unwrapExpected(types: *const ty.Table, expected: ?TypeId) ?TypeId {
+    const e = expected orelse return null;
+    return if (types.get(e).kind == .opt) types.get(e).inner else e;
 }
 fn findTypeExport(ts: []const TypeExport, name: []const u8) ?TypeId {
     var i = ts.len;
@@ -163,14 +169,14 @@ fn findTypeExport(ts: []const TypeExport, name: []const u8) ?TypeId {
 fn isPureCallee(fb: *const FnB, n: Node) bool {
     if (n.kind != .list or n.items.len == 0 or n.items[0].kind != .ident) return false;
     const nm = n.items[0].text;
-    if (bin_ops.get(nm) != null or std.meta.stringToEnum(Prim, nm) != null) return false;
+    if (bin_ops.get(nm) != null or cmp_ops.get(nm) != null or std.meta.stringToEnum(Prim, nm) != null) return false;
     if (fb.self_name.len > 0 and std.mem.eql(u8, fb.self_name, nm)) return !fb.has_effect;
-    return if (findVarUp(fb, nm)) |v| v.pure_fn else false;
+    return if (fb.findVar(nm, .up)) |v| v.pure_fn else false;
 }
 fn noteCalleeEffects(fb: *FnB, callee_n: Node, args: []const u16) void {
     if (callee_n.kind == .ident) {
         if (fb.self_name.len > 0 and std.mem.eql(u8, fb.self_name, callee_n.text)) return;
-        if (findVarUp(fb, callee_n.text)) |v| if (v.pure_fn) {
+        if (fb.findVar(callee_n.text, .up)) |v| if (v.pure_fn) {
             if (v.fn_mut != 0) for (args, 0..) |as, i| if (i < 32 and (v.fn_mut & (@as(u32, 1) << @intCast(i))) != 0) fb.noteWrite(as);
             return;
         };
@@ -187,7 +193,7 @@ fn tryCompileParGroup(fb: *FnB, nodes: []const Node, exps: ?[]const TypeId, out:
     var rts: [8]TypeId = undefined;
     var alists: [8][]const u16 = undefined;
     for (nodes, 0..) |n, i| {
-        const ct = if (fb.self_name.len > 0 and std.mem.eql(u8, fb.self_name, n.items[0].text)) try fb.selfSig(fb.ret_ty) else if (fb.findVar(n.items[0].text, false)) |v| if (v.kind == .slot) fb.b.slotTy(v.kind.slot) else return false else return false;
+        const ct = if (fb.self_name.len > 0 and std.mem.eql(u8, fb.self_name, n.items[0].text)) try fb.selfSig(fb.ret_ty) else if (fb.findVar(n.items[0].text, .local)) |v| if (v.kind == .slot) fb.b.slotTy(v.kind.slot) else return false else return false;
         const cd = types.get(ct);
         if (cd.kind != .fn_type or n.items.len - 1 != cd.fields.len or (exps != null and exps.?[i] != cd.inner)) return false;
     }
@@ -224,7 +230,7 @@ fn parseTypeName(fb: *FnB, name: []const u8) CompileError!TypeId {
     if (name.len >= 2 and (name[0] == 'i' or name[0] == 'u')) if (std.fmt.parseInt(u8, name[1..], 10)) |w| {
         if (w >= 1 and w <= 64) return types.internInt(name[0] == 'i', w);
     } else |_| {};
-    if (fb.findVar(name, true)) |v| return v.kind.type_val;
+    if (fb.findVar(name, .type_up)) |v| return v.kind.type_val;
     fb.ctx.diag.set("unknown type '{s}'", .{name});
     return error.InvalidType;
 }
@@ -237,7 +243,23 @@ fn parseType(fb: *FnB, n: Node) CompileError!TypeId {
     if (n.kind == .ident) return parseTypeName(fb, n.text);
     if (n.kind != .list or n.items.len == 0 or n.items[0].kind != .ident) return error.InvalidType;
     const h = n.items[0].text;
-    if (std.mem.eql(u8, h, "vec")) return if (n.items.len == 2) types.internNode(try parseType(fb, n.items[1])) else error.InvalidType;
+    if (std.mem.eql(u8, h, "list")) return if (n.items.len == 2) types.internNode(try parseType(fb, n.items[1])) else error.InvalidType;
+    if (n.items.len == 2 and n.items[1].kind == .sym) {
+        if (fb.findVar(h, .up)) |v| if (findTypeExport(v.mod_types, n.items[1].text)) |tid| return tid;
+    }
+    if (std.mem.eql(u8, h, "union")) {
+        var ufs: std.ArrayList(ty.Field) = .empty;
+        var ui: usize = 1;
+        while (ui < n.items.len) : (ui += 1) {
+            const nm = (try fb.ctx.expectKind(n.items[ui], .sym)).text;
+            ui += 1;
+            if (ui >= n.items.len or nm.len == 0) return error.InvalidType;
+            for (ufs.items) |prev| if (std.mem.eql(u8, prev.name, nm)) return error.InvalidType;
+            try ufs.append(fb.arena(), .{ .name = nm, .ty = try parseType(fb, n.items[ui]) });
+        }
+        if (ufs.items.len == 0) return error.InvalidType;
+        return types.intern(.@"union", ufs.items, ty.UNIT);
+    }
     var fs: std.ArrayList(ty.Field) = .empty;
     if (std.mem.eql(u8, h, "node")) {
         var i: usize = 1;
@@ -260,6 +282,16 @@ fn parseType(fb: *FnB, n: Node) CompileError!TypeId {
     }
     return error.InvalidType;
 }
+fn tryParseType(fb: *FnB, n: Node) ?TypeId {
+    if (n.kind == .list and n.items.len == 1 and n.items[0].kind == .ident and std.mem.eql(u8, n.items[0].text, "node")) return null;
+    const prev_diag = fb.ctx.diag.*;
+    const prev_node = fb.ctx.last_node;
+    return parseType(fb, n) catch {
+        fb.ctx.diag.* = prev_diag;
+        fb.ctx.last_node = prev_node;
+        return null;
+    };
+}
 
 fn compileNodeBody(fb: *FnB, nodes: []const Node, is_root: bool, expected: ?TypeId, tail: bool, is_node_form: bool) CompileError!Res {
     const types = &fb.ctx.rt.types;
@@ -279,7 +311,7 @@ fn compileNodeBody(fb: *FnB, nodes: []const Node, is_root: bool, expected: ?Type
     var i: usize = 0;
     while (i < nodes.len) : (i += 1) {
         const cur = nodes[i];
-        if (cur.kind == .list and cur.items.len > 0 and cur.items[0].kind == .ident and (std.mem.eql(u8, cur.items[0].text, "let") or std.mem.eql(u8, cur.items[0].text, "type"))) {
+        if ((is_node_form or nf > 0 or i + 1 < nodes.len) and cur.kind == .list and cur.items.len > 0 and cur.items[0].kind == .ident and (std.mem.eql(u8, cur.items[0].text, "let") or std.mem.eql(u8, cur.items[0].text, "type"))) {
             last = try compileExpr(fb, cur, null, false, "");
             continue;
         }
@@ -309,6 +341,10 @@ fn compileNodeBody(fb: *FnB, nodes: []const Node, is_root: bool, expected: ?Type
             continue;
         }
         if (nf > 0) return error.InvalidForm;
+        if (cur.kind == .list and cur.items.len > 0 and cur.items[0].kind == .ident and std.mem.eql(u8, cur.items[0].text, "try")) {
+            if (i + 1 >= nodes.len) return error.SyntaxError;
+            return compileTryRest(fb, cur, nodes[i + 1 ..], expected, tail);
+        }
         const is_last = i + 1 == nodes.len;
         last = try compileExpr(fb, cur, if (is_last) expected else null, is_last and tail, "");
     }
@@ -326,7 +362,7 @@ fn compileExpr(fb: *FnB, n: Node, expected: ?TypeId, tail: bool, bind_name: []co
     fb.ctx.mark(n);
     const types = &fb.ctx.rt.types;
     const want_opt = if (expected) |e| types.get(e).kind == .opt else false;
-    const inner_exp = if (want_opt) types.get(expected.?).inner else expected;
+    const inner_exp = unwrapExpected(types, expected);
     const r: Res = switch (n.kind) {
         .int, .flt => blk: {
             const def_t = if (n.kind == .int) ty.I64 else ty.F64;
@@ -346,7 +382,7 @@ fn compileExpr(fb: *FnB, n: Node, expected: ?TypeId, tail: bool, bind_name: []co
                 return error.UnboundIdentifier;
             };
             if (v.kind != .slot) return error.InvalidForm;
-            break :blk .{ .s = v.kind.slot, .t = fb.b.slotTy(v.kind.slot) };
+            break :blk .{ .s = v.kind.slot, .t = fb.b.slotTy(v.kind.slot), .mod_types = v.mod_types };
         },
         .list => try compileList(fb, n, expected, tail, bind_name),
     };
@@ -401,8 +437,10 @@ fn compileCallArgs(fb: *FnB, arg_nodes: []const Node, param_tys: []const TypeId,
     for (arg_nodes, param_tys, 0..) |an, pt, i| out[i] = try fb.val(an, pt);
     return arg_nodes.len;
 }
-fn emitCmpBr(fb: *FnB, op: emit.Op, a: u16, b: u16) CompileError!usize {
-    return if (fb.b.isFastCmp(op, fb.b.slotTy(a))) fb.b.emitFastCmpBr(op, a, b) else fb.b.emitBrFalse(try fb.emitRt(.bin, ty.BOOL, a, b, @backingInt(op), 0));
+fn emitCmpBr(fb: *FnB, op: emit.Op, a: u16, b: u16, invert: bool) CompileError!usize {
+    if (fb.b.isFastCmp(op, fb.b.slotTy(a))) return fb.b.emitFastCmpBr(op, a, b, invert);
+    const s = try fb.emitRt(.bin, ty.BOOL, a, b, @backingInt(op), 0);
+    return if (invert) fb.b.emitFastCmpBr(.eq, s, try fb.b.allocImm(ty.BOOL, 0), false) else fb.b.emitBrFalse(s);
 }
 fn resolveImportSrc(fb: *FnB, sp: []const u8, nm: []const u8) CompileError!elu.SourceRes {
     if (fb.ctx.opts.pinned_imports) |pi| {
@@ -466,10 +504,17 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
     if (items.len == 0) return error.SyntaxError;
     if (items[0].kind == .ident) {
         const name = items[0].text;
+        if (cmp_ops.get(name)) |c| {
+            if (items.len != 3) return error.SyntaxError;
+            const ab = try compileBinOperands(fb, if (c.swap) items[2] else items[1], if (c.swap) items[1] else items[2], null);
+            const at = fb.b.slotTy(ab[0]);
+            if (c.op != .eq and !types.isNumeric(at)) return error.TypeMismatch;
+            const s = if (fb.b.isFastCmp(c.op, at)) try fb.b.emitCmp(c.op, ab[0], ab[1]) else try fb.emitRt(.bin, ty.BOOL, ab[0], ab[1], @backingInt(c.op), 0);
+            return .{ .s = if (c.invert) try fb.b.emitCmp(.eq, s, try fb.b.allocImm(ty.BOOL, 0)) else s, .t = ty.BOOL };
+        }
         if (bin_ops.get(name)) |op| {
-            const is_cmp = @backingInt(op) >= @backingInt(emit.Op.eq);
-            if (items.len != 3 and (is_cmp or items.len != 4)) return error.SyntaxError;
-            const ab = try compileBinOperands(fb, items[1], items[2], if (!is_cmp and expected != null and (types.isNumeric(expected.?) or types.isVec(expected.?))) expected else null);
+            if (items.len != 3 and items.len != 4) return error.SyntaxError;
+            const ab = try compileBinOperands(fb, items[1], items[2], if (expected != null and (types.isNumeric(expected.?) or types.isVec(expected.?))) expected else null);
             const at = fb.b.slotTy(ab[0]);
             if (items.len == 4) {
                 if (!types.isVec(at) or @backingInt(op) > @backingInt(emit.Op.div)) return error.TypeMismatch;
@@ -477,22 +522,31 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                 if (!((ed.kind == .float or ed.kind == .int) and (ed.bits == 32 or ed.bits == 64))) return error.TypeMismatch;
                 return .{ .s = try fb.emitRt(.vector, at, ab[0], ab[1], try fb.val(items[3], at), @backingInt(op)), .t = at };
             }
-            const ad = types.get(at);
-            if ((!is_cmp and !types.isNumeric(at)) or (ad.kind == .float and @backingInt(op) >= @backingInt(emit.Op.band) and !is_cmp) or (is_cmp and op != .eq and !types.isNumeric(at))) return error.TypeMismatch;
-            const fast = fb.b.isFastCmp(op, at);
-            if (is_cmp and fast) return .{ .s = try fb.b.emitCmp(op, ab[0], ab[1]), .t = ty.BOOL };
-            if (fast and @backingInt(op) <= @backingInt(emit.Op.bxor) and (op != .div or at == ty.F64)) return .{ .s = try fb.b.emitBin(op, at, ab[0], ab[1]), .t = at };
-            const rty = if (is_cmp) ty.BOOL else at;
-            return .{ .s = try fb.emitRt(.bin, rty, ab[0], ab[1], @backingInt(op), 0), .t = rty };
+            if (!types.isNumeric(at) or (types.get(at).kind == .float and @backingInt(op) >= @backingInt(emit.Op.band))) return error.TypeMismatch;
+            if (fb.b.isFastCmp(op, at) and @backingInt(op) <= @backingInt(emit.Op.bxor) and (op != .div or at == ty.F64)) return .{ .s = try fb.b.emitBin(op, at, ab[0], ab[1]), .t = at };
+            return .{ .s = try fb.emitRt(.bin, at, ab[0], ab[1], @backingInt(op), 0), .t = at };
         }
         if (std.meta.stringToEnum(Prim, name)) |p| {
             const args = items[1..];
             return switch (p) {
                 .lambda => compileLambda(fb, node, bind_name),
-                .@"if" => compileIfWhen(fb, args, expected, tail, true),
-                .when => compileIfWhen(fb, args, expected, tail, false),
-                .cond => compileMultiArm(fb, args, expected, tail, false),
-                .case => compileMultiArm(fb, args, expected, tail, true),
+                .@"if" => compileIf(fb, args, expected, tail),
+                .match => compileMatch(fb, args, expected, tail),
+                .@"try" => error.SyntaxError,
+                .@"and" => compileLogic(fb, args, expected, true),
+                .@"or" => compileLogic(fb, args, expected, false),
+                .not => blk: {
+                    if (args.len != 1) return error.SyntaxError;
+                    const v = try fb.val(args[0], ty.BOOL);
+                    break :blk .{ .s = try fb.b.emitCmp(.eq, v, try fb.b.allocImm(ty.BOOL, 0)), .t = ty.BOOL };
+                },
+                .str => blk: {
+                    if (args.len == 0) break :blk .{ .s = try fb.emitBytes(ty.TEXT, ""), .t = ty.TEXT };
+                    if (args.len == 1) break :blk .{ .s = try fb.val(args[0], ty.TEXT), .t = ty.TEXT };
+                    const ps = try fb.arena().alloc(u16, args.len);
+                    for (args, 0..) |an, i| ps[i] = try fb.val(an, ty.TEXT);
+                    break :blk .{ .s = try fb.emitRt(.str_cat, ty.TEXT, 0, @intCast(ps.len), @intFromPtr(ps.ptr), 0), .t = ty.TEXT };
+                },
                 .let, .type => blk: {
                     if (args.len != 2) return error.SyntaxError;
                     if (p == .let and args[0].kind == .list) {
@@ -513,7 +567,7 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                         if (p == .type) try fb.vars.append(fb.arena(), .{ .name = nm, .kind = .{ .type_val = try parseType(fb, args[1]) } }) else {
                             const r = try compileExpr(fb, args[1], null, false, nm);
                             if (r.s == NONE) return error.InvalidForm;
-                            try fb.vars.append(fb.arena(), .{ .name = nm, .kind = .{ .slot = r.s }, .pure_fn = if (r.fn_meta) |f| !f.has_effect else false, .fn_mut = if (r.fn_meta) |f| f.mut_mask else 0 });
+                            try fb.vars.append(fb.arena(), .{ .name = nm, .kind = .{ .slot = r.s }, .pure_fn = if (r.fn_meta) |f| !f.has_effect else false, .fn_mut = if (r.fn_meta) |f| f.mut_mask else 0, .mod_types = r.mod_types });
                         }
                     }
                     break :blk .{ .s = if (tail) try fb.b.allocImm(ty.UNIT, 0) else NONE, .t = ty.UNIT };
@@ -574,12 +628,39 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                     if (p == .bits and (!types.isNumeric(st) or !types.isNumeric(dt) or types.bitWidth(st) != types.bitWidth(dt))) return error.TypeMismatch;
                     break :blk .{ .s = try fb.emitRt(.cast, dt, v, @intFromBool(p == .bits), dt, 0), .t = dt };
                 },
-                .vec => blk: {
-                    if (args.len != 3) return error.SyntaxError;
+                .repeat => blk: {
+                    if (args.len != 2 and args.len != 3) return error.SyntaxError;
                     const n = try fb.val(args[0], ty.U64);
-                    const elem = try parseType(fb, args[2]);
+                    const exp_elem: ?TypeId = if (args.len == 3) try parseType(fb, args[2]) else if (unwrapExpected(types, expected)) |e| (if (types.isVec(e)) types.get(e).inner else null) else null;
+                    const fill = try fb.val(args[1], exp_elem);
+                    const elem = exp_elem orelse fb.b.slotTy(fill);
                     const dt = try types.internNode(elem);
-                    const dst = try fb.emitRt(.node_dyn, dt, n, try fb.val(args[1], elem), dt, 0);
+                    const dst = try fb.emitRt(.node_dyn, dt, n, fill, dt, 0);
+                    try fb.fresh_vecs.append(fb.arena(), dst);
+                    break :blk .{ .s = dst, .t = dt };
+                },
+                .list => blk: {
+                    const exp_elem: ?TypeId = if (unwrapExpected(types, expected)) |e| (if (types.isVec(e)) types.get(e).inner else null) else null;
+                    const empty_elem: ?TypeId = if (args.len == 0) (exp_elem orelse return error.InvalidType) else if (args.len == 1) tryParseType(fb, args[0]) else null;
+                    if (empty_elem) |elem| {
+                        const dt = try types.internNode(elem);
+                        const dst = try fb.emitRt(.node_dyn, dt, try fb.b.allocImm(ty.U64, 0), try fb.b.allocImm(elem, 0), dt, 0);
+                        try fb.fresh_vecs.append(fb.arena(), dst);
+                        break :blk .{ .s = dst, .t = dt };
+                    }
+                    const e0 = try fb.val(args[0], exp_elem);
+                    const elem = exp_elem orelse fb.b.slotTy(e0);
+                    const dt = try types.internNode(elem);
+                    if (args.len == 1) {
+                        const dst = try fb.emitRt(.node_dyn, dt, try fb.b.allocImm(ty.U64, 1), e0, dt, 0);
+                        try fb.fresh_vecs.append(fb.arena(), dst);
+                        break :blk .{ .s = dst, .t = dt };
+                    }
+                    const vals = try fb.arena().alloc(u16, args.len);
+                    vals[0] = e0;
+                    for (args[1..], 1..) |an, idx| vals[idx] = try fb.val(an, elem);
+                    const dst = try fb.emitRt(.node_dyn, dt, try fb.b.allocImm(ty.U64, args.len), try fb.b.allocImm(elem, 0), dt, 0);
+                    for (vals, 0..) |vs, idx| _ = try fb.emitRt(.set, dt, dst, vs, try fb.b.allocImm(ty.U64, idx), 0);
                     try fb.fresh_vecs.append(fb.arena(), dst);
                     break :blk .{ .s = dst, .t = dt };
                 },
@@ -652,7 +733,7 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                 },
                 .fail => blk: {
                     if (args.len > 1) return error.SyntaxError;
-                    try fb.b.emitRtCall(@intFromPtr(&elu.rtOp), elu.packOp(.fail, 0, if (args.len == 1) try fb.val(args[0], ty.SYMBOL) else NONE, 0), 0, 0, 1, false);
+                    try fb.b.emitOp(.fail, 0, if (args.len == 1) try fb.val(args[0], ty.SYMBOL) else NONE, 0, 0, 0, false);
                     break :blk .{ .s = NONE, .t = ty.NEVER };
                 },
             };
@@ -664,6 +745,10 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
             try fb.b.emitTailSelf(args[0..try compileCallArgs(fb, items[1..], ptys[0..fb.nparams], &args)]);
             return .{ .s = NONE, .t = fb.ret_ty };
         }
+        if (fb.findVar(name, .type_up)) |tv| if (types.get(tv.kind.type_val).kind == .@"union") return compileUnionCtor(fb, tv.kind.type_val, items[1..]);
+    }
+    if (items[0].kind == .sym) {
+        if (unwrapExpected(types, expected)) |uty| if (types.get(uty).kind == .@"union") return compileUnionCtor(fb, uty, items);
     }
     const callee = try fb.val(items[0], null);
     const ct0 = fb.b.slotTy(callee);
@@ -717,26 +802,27 @@ fn compileLambda(fb: *FnB, node: Node, sname: []const u8) CompileError!Res {
     try child.b.begin(child.nparams);
     const body = items[2 .. items.len - 1];
     child.has_effect = bodyHasHardEffect(body);
-    for (body, 0..) |bn, i| _ = try compileExpr(&child, bn, if (i + 1 == body.len) child.ret_ty else null, i + 1 == body.len, "");
+    _ = try compileNodeBody(&child, body, false, child.ret_ty, true, false);
     const f = try child.finalize(child.ret_ty);
     const cp = if (child.caps.items.len > 0) @intFromPtr((try fb.arena().dupe(u16, child.caps.items)).ptr) else 0;
     return .{ .s = try fb.emitRt(.closure, f.sig, 0, @intCast(child.caps.items.len), @intFromPtr(f), cp), .t = f.sig, .fn_meta = f };
 }
 
-const CondJump = struct { br_off: usize = 0, bind_name: []const u8 = "", bind_opt: u16 = NONE, bind_inner: TypeId = ty.UNIT };
+const ArmBind = struct { name: []const u8 = "", src: u16 = NONE, ty: TypeId = ty.UNIT, mode: enum { none, opt, union_pay } = .none };
+const CondJump = struct { br_off: usize = 0, bind: ArmBind = .{} };
 fn compileCond(fb: *FnB, n: Node) CompileError!CondJump {
     fb.ctx.mark(n);
     if (n.kind == .list and n.items.len == 3 and n.items[0].kind == .ident) {
         if (std.mem.eql(u8, n.items[0].text, "let")) {
             const opt = try fb.val(n.items[2], null);
             const od = fb.ctx.rt.types.get(fb.b.slotTy(opt));
-            return if (od.kind == .opt) .{ .br_off = try fb.b.emitBrFalse(opt), .bind_name = (try fb.ctx.expectKind(n.items[1], .ident)).text, .bind_opt = opt, .bind_inner = od.inner } else error.TypeMismatch;
+            return if (od.kind == .opt) .{ .br_off = try fb.b.emitBrFalse(opt), .bind = .{ .name = (try fb.ctx.expectKind(n.items[1], .ident)).text, .src = opt, .ty = od.inner, .mode = .opt } } else error.TypeMismatch;
         }
-        if (bin_ops.get(n.items[0].text)) |op| if (@backingInt(op) >= @backingInt(emit.Op.eq)) {
-            const ab = try compileBinOperands(fb, n.items[1], n.items[2], null);
-            if (op != .eq and !fb.ctx.rt.types.isNumeric(fb.b.slotTy(ab[0]))) return error.TypeMismatch;
-            return .{ .br_off = try emitCmpBr(fb, op, ab[0], ab[1]) };
-        };
+        if (cmp_ops.get(n.items[0].text)) |c| {
+            const ab = try compileBinOperands(fb, if (c.swap) n.items[2] else n.items[1], if (c.swap) n.items[1] else n.items[2], null);
+            if (c.op != .eq and !fb.ctx.rt.types.isNumeric(fb.b.slotTy(ab[0]))) return error.TypeMismatch;
+            return .{ .br_off = try emitCmpBr(fb, c.op, ab[0], ab[1], c.invert) };
+        }
     }
     return .{ .br_off = try fb.b.emitBrFalse(try fb.val(n, ty.BOOL)) };
 }
@@ -747,13 +833,12 @@ const Branch = struct {
     jumps: std.ArrayList(usize) = .empty,
     tail: bool,
     total: bool,
-    fn runArm(self: *Branch, fb: *FnB, nodes: []const Node, cj: CondJump, seq: bool, is_last: bool) CompileError!void {
+    fn runArm(self: *Branch, fb: *FnB, nodes: []const Node, bind: ArmBind, seq: bool, is_last: bool) CompileError!void {
         const sv = fb.vars.items.len;
         defer fb.vars.items.len = sv;
-        if (cj.bind_opt != NONE) {
-            const val_s = try fb.b.allocSlot(cj.bind_inner);
-            try fb.b.emitMov(val_s, if (!fb.ctx.rt.types.isBoxedOpt(fb.b.slotTy(cj.bind_opt))) cj.bind_opt else try fb.b.emitFieldGet(cj.bind_opt, 0, cj.bind_inner));
-            try fb.vars.append(fb.arena(), .{ .name = cj.bind_name, .kind = .{ .slot = val_s } });
+        if (bind.mode != .none) {
+            const ps = if (bind.mode == .union_pay) try fb.b.emitFieldGet(bind.src, 0, bind.ty) else try fb.unwrapOpt(bind.src, bind.ty);
+            try fb.vars.append(fb.arena(), .{ .name = bind.name, .kind = .{ .slot = ps } });
         }
         const exp = if (!self.total) (if (self.tail) ty.UNIT else null) else self.res_ty;
         const r = if (seq) try compileNodeBody(fb, nodes, false, exp, self.tail, false) else try compileExpr(fb, nodes[0], exp, self.tail, "");
@@ -789,65 +874,195 @@ const Branch = struct {
         return .{ .s = self.out, .t = self.res_ty orelse ty.NEVER };
     }
 };
-fn compileIfWhen(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool, comptime is_if: bool) CompileError!Res {
-    if ((is_if and args.len != 3) or (!is_if and args.len < 2)) return error.SyntaxError;
-    if (!is_if and expected != null and expected.? != ty.UNIT and expected.? != ty.NEVER) return error.TypeMismatch;
+
+fn compileUnionCtor(fb: *FnB, uty: TypeId, items: []const Node) CompileError!Res {
+    const types = &fb.ctx.rt.types;
+    if (items.len < 1 or items.len > 2) return error.SyntaxError;
+    const tag_nm = (try fb.ctx.expectKind(items[0], .sym)).text;
+    const tag_idx = types.fieldIndex(uty, tag_nm) orelse return error.InvalidForm;
+    const pt = types.get(uty).fields[tag_idx].ty;
+    const pv: u16 = if (items.len == 1) blk: {
+        if (pt != ty.UNIT) return error.ArityMismatch;
+        break :blk try fb.b.allocImm(ty.UNIT, 0);
+    } else try fb.val(items[1], pt);
+    return .{ .s = try fb.emitRt(.opt_wrap, uty, pv, @intCast(tag_idx), uty, 0), .t = uty };
+}
+
+fn compileTryRest(fb: *FnB, try_node: Node, rest: []const Node, expected: ?TypeId, tail: bool) CompileError!Res {
+    const args = try_node.items[1..];
+    if (args.len < 1 or args.len > 2) return error.SyntaxError;
     const cj = try compileCond(fb, args[0]);
     const post_cmp = fb.b.span_cost;
-    var br: Branch = .{ .res_ty = if (is_if) expected else ty.UNIT, .tail = tail, .total = is_if };
-    try br.runArm(fb, if (is_if) args[1..2] else args[1..], cj, !is_if, false);
+    var br: Branch = .{ .res_ty = expected, .tail = tail, .total = true };
+    try br.runArm(fb, rest, cj.bind, true, false);
     try br.endArm(fb, cj.br_off, post_cmp);
-    if (is_if) try br.runArm(fb, args[2..3], .{}, false, true);
+    const fb_n: Node = if (args.len == 2) args[1] else .{ .kind = .ident, .text = "nil", .off = try_node.off, .len = try_node.len };
+    try br.runArm(fb, &.{fb_n}, .{}, false, true);
     return br.finish(fb);
 }
-fn compileMultiArm(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool, comptime is_case: bool) CompileError!Res {
+
+fn compileLogic(fb: *FnB, args: []const Node, expected: ?TypeId, comptime is_and: bool) CompileError!Res {
+    if (args.len < 2) return error.SyntaxError;
     const types = &fb.ctx.rt.types;
-    if (is_case and args.len < 2) return error.SyntaxError;
-    const sv: u16 = if (is_case) try fb.val(args[0], null) else NONE;
-    const st: TypeId = if (is_case) fb.b.slotTy(sv) else ty.UNIT;
+    // Check for optional defaulting: [or opt fallback...]
+    if (!is_and) {
+        const first = try fb.val(args[0], null);
+        const ft = fb.b.slotTy(first);
+        if (types.get(ft).kind == .opt) {
+            const inner = types.get(ft).inner;
+            const out_ty: TypeId = if (args.len > 2) ft else if (expected) |e| e else inner;
+            const out = try fb.b.allocSlot(out_ty);
+            const br_nil = try fb.b.emitBrFalse(first);
+            const post_cmp = fb.b.span_cost;
+            if (out_ty == ft) {
+                try fb.b.emitMov(out, first);
+            } else if (out_ty == inner) {
+                try fb.b.emitMov(out, if (!types.isBoxedOpt(ft)) first else try fb.b.emitFieldGet(first, 0, inner));
+            } else return error.TypeMismatch;
+            try fb.b.flushCost(0, .yield);
+            const jmp_end = try fb.b.emitJmp();
+            try fb.b.patchHere(br_nil);
+            fb.b.span_cost = post_cmp;
+            const rest_s = if (args.len == 2) try fb.val(args[1], out_ty) else (try compileLogic(fb, args[1..], expected, false)).s;
+            if (fb.b.slotTy(rest_s) != out_ty) return error.TypeMismatch;
+            try fb.b.emitMov(out, rest_s);
+            try fb.b.patchHere(jmp_end);
+            return .{ .s = out, .t = out_ty };
+        }
+        if (ft != ty.BOOL) return error.TypeMismatch;
+        const out = try fb.b.allocSlot(ty.BOOL);
+        var jumps: std.ArrayList(usize) = .empty;
+        for (0..args.len - 1) |i| {
+            const v = if (i == 0) first else try fb.val(args[i], ty.BOOL);
+            try fb.b.emitMov(out, v);
+            const bf = try fb.b.emitBrFalse(v);
+            try fb.b.flushCost(0, .yield);
+            try jumps.append(fb.arena(), try fb.b.emitJmp());
+            try fb.b.patchHere(bf);
+        }
+        try fb.b.emitMov(out, try fb.val(args[args.len - 1], ty.BOOL));
+        for (jumps.items) |jp| try fb.b.patchHere(jp);
+        return .{ .s = out, .t = ty.BOOL };
+    }
+    // is_and
+    const out = try fb.b.allocSlot(ty.BOOL);
+    var jumps: std.ArrayList(usize) = .empty;
+    for (args[0 .. args.len - 1]) |an| {
+        const v = try fb.val(an, ty.BOOL);
+        try fb.b.emitMov(out, v);
+        try jumps.append(fb.arena(), try fb.b.emitBrFalse(v));
+    }
+    try fb.b.emitMov(out, try fb.val(args[args.len - 1], ty.BOOL));
+    for (jumps.items) |jp| try fb.b.patchHere(jp);
+    return .{ .s = out, .t = ty.BOOL };
+}
+
+fn compileIf(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool) CompileError!Res {
+    if (args.len < 3 or (args.len & 1) == 0) return error.SyntaxError;
+    var br: Branch = .{ .res_ty = expected, .tail = tail, .total = true };
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 2) {
+        const cj = try compileCond(fb, args[i]);
+        const post_cmp = fb.b.span_cost;
+        try br.runArm(fb, args[i + 1 .. i + 2], cj.bind, false, false);
+        try br.endArm(fb, cj.br_off, post_cmp);
+    }
+    try br.runArm(fb, args[args.len - 1 .. args.len], .{}, false, true);
+    return br.finish(fb);
+}
+
+fn compileMatch(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool) CompileError!Res {
+    const types = &fb.ctx.rt.types;
+    // [match scrutinee pat1 expr1 pat2 expr2 ... (else exprN)?]
+    if (args.len < 3 or (args.len & 1) == 0) return error.SyntaxError;
+    const sv = try fb.val(args[0], null);
+    const st = fb.b.slotTy(sv);
     const sd = types.get(st);
-    if (is_case and sd.kind != .int and sd.kind != .bool and sd.kind != .symbol and sd.kind != .text) return error.TypeMismatch;
-    const arms = if (is_case) args[1..] else args;
-    if (arms.len == 0) return error.SyntaxError;
-    const la = arms[arms.len - 1];
-    const exhaustive = (la.kind == .list and la.items.len >= 2 and la.items[0].kind == .ident and std.mem.eql(u8, la.items[0].text, "else")) or (is_case and sd.kind == .bool and arms.len == 2);
+    if (sd.kind != .@"union" and sd.kind != .opt and sd.kind != .int and sd.kind != .bool and sd.kind != .symbol and sd.kind != .text) return error.TypeMismatch;
+
+    const pairs = args[1..];
+    const n_arms = pairs.len / 2;
+    const last_pat = pairs[pairs.len - 2];
+    const has_else = last_pat.kind == .ident and std.mem.eql(u8, last_pat.text, "else");
+
+    // Pre-check exhaustiveness
+    const exhaustive = has_else or
+        (sd.kind == .bool and n_arms == 2) or
+        (sd.kind == .opt and n_arms == 2) or
+        (sd.kind == .@"union" and n_arms == sd.fields.len);
     if (!exhaustive and expected != null and expected.? != ty.UNIT and expected.? != ty.NEVER) return error.TypeMismatch;
+
     var br: Branch = .{ .res_ty = if (exhaustive) expected else ty.UNIT, .tail = tail, .total = exhaustive };
+    const tag_slot: u16 = if (sd.kind == .@"union") try fb.b.emitLen(sv) else NONE;
+
     var seen_bits: std.ArrayList(u64) = .empty;
     var seen_strs: std.ArrayList([]const u8) = .empty;
-    for (arms, 0..) |arm, ai| {
-        if (arm.kind != .list or arm.items.len < 2) return error.SyntaxError;
-        const k = arm.items[0];
-        if (k.kind == .ident and std.mem.eql(u8, k.text, "else")) {
-            if (ai + 1 != arms.len) return error.SyntaxError;
-            try br.runArm(fb, arm.items[1..], .{}, true, true);
+    var seen_some = false;
+    var seen_nil = false;
+
+    var ai: usize = 0;
+    while (ai < n_arms) : (ai += 1) {
+        const pat = pairs[ai * 2];
+        const body = pairs[ai * 2 + 1 .. ai * 2 + 2];
+        if (pat.kind == .ident and std.mem.eql(u8, pat.text, "else")) {
+            if (ai + 1 != n_arms) return error.SyntaxError;
+            try br.runArm(fb, body, .{}, false, true);
             break;
         }
-        var cj: CondJump = .{};
-        var last_bool = false;
-        if (is_case) {
+        var br_off: usize = 0;
+        var last_arm = false;
+        var bind: ArmBind = .{};
+
+        if (sd.kind == .@"union") {
+            if (pat.kind != .list or pat.items.len < 1 or pat.items.len > 2) return error.SyntaxError;
+            const tnm = (try fb.ctx.expectKind(pat.items[0], .sym)).text;
+            const ti = types.fieldIndex(st, tnm) orelse return error.InvalidForm;
+            for (seen_bits.items) |prev| if (prev == ti) return error.InvalidForm;
+            try seen_bits.append(fb.arena(), ti);
+            if (pat.items.len == 2) {
+                const bn = (try fb.ctx.expectKind(pat.items[1], .ident)).text;
+                if (!std.mem.eql(u8, bn, "_")) bind = .{ .name = bn, .src = sv, .ty = sd.fields[ti].ty, .mode = .union_pay };
+            }
+            last_arm = seen_bits.items.len == sd.fields.len;
+            if (!last_arm) br_off = try emitCmpBr(fb, .eq, tag_slot, try fb.b.allocImm(ty.U64, ti), false);
+        } else if (sd.kind == .opt) {
+            if (pat.kind == .ident and std.mem.eql(u8, pat.text, "nil")) {
+                if (seen_nil) return error.InvalidForm;
+                seen_nil = true;
+                last_arm = seen_some and seen_nil;
+                if (!last_arm) br_off = try emitCmpBr(fb, .eq, sv, try fb.b.allocImm(st, 0), false);
+            } else if (pat.kind == .list and pat.items.len == 2 and pat.items[0].kind == .sym and std.mem.eql(u8, pat.items[0].text, "some")) {
+                if (seen_some) return error.InvalidForm;
+                seen_some = true;
+                const bn = (try fb.ctx.expectKind(pat.items[1], .ident)).text;
+                if (!std.mem.eql(u8, bn, "_")) bind = .{ .name = bn, .src = sv, .ty = sd.inner, .mode = .opt };
+                last_arm = seen_some and seen_nil;
+                if (!last_arm) br_off = try fb.b.emitBrFalse(sv);
+            } else return error.SyntaxError;
+        } else {
             const ks: u16 = if (sd.kind == .text) blk: {
-                const bs = try parse.readTextLit(fb.arena(), k);
+                const bs = try parse.readTextLit(fb.arena(), pat);
                 for (seen_strs.items) |prev| if (std.mem.eql(u8, prev, bs)) return error.InvalidForm;
                 try seen_strs.append(fb.arena(), bs);
                 break :blk try fb.emitBytes(ty.TEXT, bs);
             } else blk: {
                 const kb: u64 = switch (sd.kind) {
-                    .int => if (k.kind == .int) try parse.parseLitBits(types, k, st) else return error.TypeMismatch,
-                    .bool => if (k.kind == .ident and std.mem.eql(u8, k.text, "true")) 1 else if (k.kind == .ident and std.mem.eql(u8, k.text, "false")) 0 else return error.TypeMismatch,
-                    .symbol => if (k.kind == .sym) try fb.ctx.rt.internSymbol(k.text) else return error.TypeMismatch,
+                    .int => if (pat.kind == .int) try parse.parseLitBits(types, pat, st) else return error.TypeMismatch,
+                    .bool => if (pat.kind == .ident and std.mem.eql(u8, pat.text, "true")) 1 else if (pat.kind == .ident and std.mem.eql(u8, pat.text, "false")) 0 else return error.TypeMismatch,
+                    .symbol => if (pat.kind == .sym) try fb.ctx.rt.internSymbol(pat.text) else return error.TypeMismatch,
                     else => unreachable,
                 };
                 for (seen_bits.items) |prev| if (prev == kb) return error.InvalidForm;
                 try seen_bits.append(fb.arena(), kb);
                 break :blk try fb.b.allocImm(st, kb);
             };
-            last_bool = sd.kind == .bool and seen_bits.items.len == 2;
-            if (!last_bool) cj.br_off = try emitCmpBr(fb, .eq, sv, ks);
-        } else cj = try compileCond(fb, k);
+            last_arm = sd.kind == .bool and seen_bits.items.len == 2;
+            if (!last_arm) br_off = try emitCmpBr(fb, .eq, sv, ks, false);
+        }
+
         const post_cmp = fb.b.span_cost;
-        try br.runArm(fb, arm.items[1..], cj, true, last_bool);
-        if (!last_bool) try br.endArm(fb, cj.br_off, post_cmp);
+        try br.runArm(fb, body, bind, false, last_arm);
+        if (!last_arm) try br.endArm(fb, br_off, post_cmp);
     }
     return br.finish(fb);
 }

@@ -72,10 +72,24 @@ fn findManifestDir(io: std.Io, alloc: std.mem.Allocator, origin: []const u8) ?[]
 }
 
 fn cacheDir(hc: *const host.HostCtx, alloc: std.mem.Allocator) ![]u8 {
-    if (builtin.os.tag != .windows) {
-        if (hc.environ.getPosix("ELU_CACHE")) |v| if (v.len > 0) return alloc.dupe(u8, v);
-        if (hc.environ.getPosix("XDG_CACHE_HOME")) |v| if (v.len > 0) return std.fs.path.join(alloc, &.{ v, "elu" });
-        if (hc.environ.getPosix("HOME")) |v| if (v.len > 0) return std.fs.path.join(alloc, &.{ v, ".cache", "elu" });
+    if (try hc.getEnv(alloc, "ELU_CACHE")) |v| {
+        if (v.len > 0) return v;
+        alloc.free(v);
+    }
+    if (builtin.os.tag == .windows) {
+        if (try hc.getEnv(alloc, "LOCALAPPDATA")) |v| {
+            defer alloc.free(v);
+            if (v.len > 0) return std.fs.path.join(alloc, &.{ v, "elu" });
+        }
+    } else {
+        if (try hc.getEnv(alloc, "XDG_CACHE_HOME")) |v| {
+            defer alloc.free(v);
+            if (v.len > 0) return std.fs.path.join(alloc, &.{ v, "elu" });
+        }
+        if (try hc.getEnv(alloc, "HOME")) |v| {
+            defer alloc.free(v);
+            if (v.len > 0) return std.fs.path.join(alloc, &.{ v, ".cache", "elu" });
+        }
     }
     return alloc.dupe(u8, ".elu-cache");
 }
@@ -169,6 +183,23 @@ pub fn resolvePkg(rt: *elu.Runtime, hc: *host.HostCtx, caller_origin: []const u8
     return .{ .src = std.Io.Dir.cwd().readFileAlloc(hc.io, entry_path, alloc, .limited(host.MAX_SRC_BYTES)) catch return null, .origin = entry_path };
 }
 
+fn writeManifest(io: std.Io, alloc: std.mem.Allocator, man: Manifest) !void {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(alloc, ":name    \"{s}\"\n:version \"{s}\"\n:entry   \"{s}\"\n", .{ man.name, man.version, man.entry });
+    if (man.build) |b| try buf.print(alloc, ":build   \"{s}\"\n", .{b});
+    if (man.ext) |e| try buf.print(alloc, ":ext     \"{s}\"\n", .{e});
+    try buf.appendSlice(alloc, if (man.deps.len == 0) ":deps    [node]\n" else ":deps    [node\n");
+    for (man.deps) |d| {
+        try buf.print(alloc, "  :{s} [node", .{d.name});
+        if (d.git) |g| try buf.print(alloc, " :git \"{s}\"", .{g});
+        if (d.rev) |r| try buf.print(alloc, " :rev \"{s}\"", .{r});
+        if (d.path) |p| try buf.print(alloc, " :path \"{s}\"", .{p});
+        try buf.appendSlice(alloc, "]\n");
+    }
+    if (man.deps.len > 0) try buf.appendSlice(alloc, "]\n");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "pkg.elu", .data = buf.items });
+}
+
 pub fn cmdInit(io: std.Io, alloc: std.mem.Allocator, name_opt: ?[]const u8, w: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
     if (cwd.statFile(io, "pkg.elu", .{})) |_| {
@@ -176,7 +207,7 @@ pub fn cmdInit(io: std.Io, alloc: std.mem.Allocator, name_opt: ?[]const u8, w: *
         return error.AlreadyExists;
     } else |_| {}
     const name = name_opt orelse std.fs.path.basename(cwd.realPathFileAlloc(io, ".", alloc) catch "app");
-    try cwd.writeFile(io, .{ .sub_path = "pkg.elu", .data = try std.fmt.allocPrint(alloc, ":name    \"{s}\"\n:version \"0.1.0\"\n:entry   \"src/main.elu\"\n:deps    [node]\n", .{name}) });
+    try writeManifest(io, alloc, .{ .name = name });
     if (cwd.statFile(io, "src/main.elu", .{})) |_| {} else |_| {
         try cwd.createDirPath(io, "src");
         try cwd.writeFile(io, .{ .sub_path = "src/main.elu", .data = "[let [:write] [import :host :sys]]\n[write \"hello from elu\\n\"]\n" });
@@ -237,20 +268,9 @@ pub fn cmdAdd(rt: *elu.Runtime, hc: *host.HostCtx, alloc: std.mem.Allocator, arg
         } else try new_deps.append(alloc, d);
     }
     if (!replaced) try new_deps.append(alloc, nd);
-    var buf: std.ArrayList(u8) = .empty;
-    try buf.print(alloc, ":name    \"{s}\"\n:version \"{s}\"\n:entry   \"{s}\"\n", .{ man.name, man.version, man.entry });
-    if (man.build) |b| try buf.print(alloc, ":build   \"{s}\"\n", .{b});
-    if (man.ext) |e| try buf.print(alloc, ":ext     \"{s}\"\n", .{e});
-    try buf.appendSlice(alloc, if (new_deps.items.len == 0) ":deps    [node]\n" else ":deps    [node\n");
-    for (new_deps.items) |d| {
-        try buf.print(alloc, "  :{s} [node", .{d.name});
-        if (d.git) |g| try buf.print(alloc, " :git \"{s}\"", .{g});
-        if (d.rev) |r| try buf.print(alloc, " :rev \"{s}\"", .{r});
-        if (d.path) |p| try buf.print(alloc, " :path \"{s}\"", .{p});
-        try buf.appendSlice(alloc, "]\n");
-    }
-    if (new_deps.items.len > 0) try buf.appendSlice(alloc, "]\n");
-    try std.Io.Dir.cwd().writeFile(hc.io, .{ .sub_path = "pkg.elu", .data = buf.items });
+    var updated = man;
+    updated.deps = new_deps.items;
+    try writeManifest(hc.io, alloc, updated);
     try w.print("elu add: {s} -> {s}\n", .{ name, rev orelse target });
     if (is_git) _ = try ensureFetched(hc, alloc, target, rev.?);
 }

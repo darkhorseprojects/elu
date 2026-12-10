@@ -112,7 +112,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("10M branches (native, median 7): {d:.2} ms\n", .{@as(f64, @floatFromInt(median(&br_times))) / 1e6});
 
     const vec_n: usize = 1_000_000;
-    const vadd_fn = try compileLambdaFn(&rt, "[let vadd [lambda [d [vec f64] a [vec f64] b [vec f64] k i64] [cond [[< k 10] [+ d a b] [vadd d a b [+ k 1]]] [else d]] [vec f64]]] vadd");
+    const vadd_fn = try compileLambdaFn(&rt, "[let vadd [lambda [d [list f64] a [list f64] b [list f64] k i64] [if [< k 10] [vadd [+ d a b] a b [+ k 1]] d] [list f64]]] vadd");
     defer vadd_fn.deinit();
     const node_ty = try rt.types.internNode(ty.F64);
     const vm = try elu.Machine.init(&rt, .{ .fuel = 1_000_000_000, .bytes = 64 * 1024 * 1024 }, 0);

@@ -71,6 +71,34 @@ pub fn vmRelease(slice: []align(PAGE) u8) void {
     if (builtin.os.tag == .windows) _ = Win.VirtualFree(slice.ptr, 0, 0x8000) else std.posix.munmap(slice);
 }
 
+const Worklist = struct {
+    inline_buf: [64]u64 = undefined,
+    inline_len: usize = 0,
+    heap: std.ArrayList(u64) = .empty,
+    gpa: std.mem.Allocator,
+
+    fn deinit(self: *Worklist) void {
+        self.heap.deinit(self.gpa);
+    }
+    fn push(self: *Worklist, ptr: u64) !void {
+        if (ptr == 0 or (ptr & HOST_BIT) != 0) return;
+        if (self.inline_len < self.inline_buf.len) {
+            self.inline_buf[self.inline_len] = ptr;
+            self.inline_len += 1;
+        } else {
+            try self.heap.append(self.gpa, ptr);
+        }
+    }
+    fn pop(self: *Worklist) ?u64 {
+        if (self.heap.items.len > 0) return self.heap.pop().?;
+        if (self.inline_len > 0) {
+            self.inline_len -= 1;
+            return self.inline_buf[self.inline_len];
+        }
+        return null;
+    }
+};
+
 pub const Pool = struct {
     gpa: std.mem.Allocator,
     used: std.atomic.Value(u64) = .init(0),
@@ -112,19 +140,34 @@ pub const Pool = struct {
     }
     pub inline fn retain(ptr: u64) void {
         if (ptr == 0 or (ptr & HOST_BIT) != 0) return;
-        const prev = @atomicRmw(u32, &hdr(ptr).rc, .Add, 1, .monotonic);
-        std.debug.assert(prev > 0);
+        const rc_ptr = &hdr(ptr).rc;
+        var cur = @atomicLoad(u32, rc_ptr, .monotonic);
+        while (cur != std.math.maxInt(u32)) {
+            std.debug.assert(cur > 0);
+            cur = @cmpxchgWeak(u32, rc_ptr, cur, cur + 1, .monotonic, .monotonic) orelse return;
+        }
     }
-    const RelCtx = struct { p: *Pool, types: *const ty.Table };
-    fn relCb(ctx: RelCtx, slot: *u64, _: TypeId) !void {
-        ctx.p.release(ctx.types, slot.*);
+    fn pushSlotCb(wl: *Worklist, slot: *u64, _: TypeId) !void {
+        try wl.push(slot.*);
     }
     pub fn release(self: *Pool, types: *const ty.Table, ptr: u64) void {
         if (ptr == 0 or (ptr & HOST_BIT) != 0) return;
-        const h = hdr(ptr);
-        if (@atomicRmw(u32, &h.rc, .Sub, 1, .acq_rel) != 1) return;
-        types.forEachSlot(.ref, h.ty, h.length, payload(h), RelCtx{ .p = self, .types = types }, relCb) catch unreachable;
+        const first = hdr(ptr);
+        if (@atomicLoad(u32, &first.rc, .acquire) == std.math.maxInt(u32)) return;
+        if (@atomicRmw(u32, &first.rc, .Sub, 1, .acq_rel) != 1) return;
+
+        var wl: Worklist = .{ .gpa = self.gpa };
+        defer wl.deinit();
+        types.forEachSlot(.ref, first.ty, first.length, payload(first), &wl, pushSlotCb) catch {};
         self.freeRaw(ptr);
+
+        while (wl.pop()) |p| {
+            const h = hdr(p);
+            if (@atomicLoad(u32, &h.rc, .acquire) == std.math.maxInt(u32)) continue;
+            if (@atomicRmw(u32, &h.rc, .Sub, 1, .acq_rel) != 1) continue;
+            types.forEachSlot(.ref, h.ty, h.length, payload(h), &wl, pushSlotCb) catch {};
+            self.freeRaw(p);
+        }
     }
     pub fn freeRaw(self: *Pool, ptr: u64) void {
         const h = hdr(ptr);
@@ -132,15 +175,18 @@ pub const Pool = struct {
         self.gpa.free(@as([*]align(16) u8, @ptrCast(@alignCast(h)))[0..ext]);
         _ = self.used.fetchSub(ext, .release);
     }
-    const FindCtx = struct { types: *const ty.Table, target: u64 };
-    fn findCb(ctx: FindCtx, slot: *u64, _: TypeId) !void {
-        if (containsPtr(ctx.types, slot.*, ctx.target)) return error.Found;
-    }
     pub fn containsPtr(types: *const ty.Table, ptr: u64, target: u64) bool {
         if (ptr == 0 or (ptr & HOST_BIT) != 0) return false;
         if (ptr == target) return true;
-        const h = hdr(ptr);
-        types.forEachSlot(.ref, h.ty, h.length, payload(h), FindCtx{ .types = types, .target = target }, findCb) catch return true;
+        var wl: Worklist = .{ .gpa = std.heap.page_allocator };
+        defer wl.deinit();
+        wl.push(ptr) catch return true;
+        while (wl.pop()) |p| {
+            if (p == target) return true;
+            const h = hdr(p);
+            // Fail-safe on OOM: conservatively report cycle/overlap.
+            types.forEachSlot(.ref, h.ty, h.length, payload(h), &wl, pushSlotCb) catch return true;
+        }
         return false;
     }
 };

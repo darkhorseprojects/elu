@@ -16,7 +16,7 @@ pub const F32: TypeId = 11;
 pub const F64: TypeId = 12;
 pub const HANDLE: TypeId = 13;
 
-pub const Kind = enum(u8) { unit, bool, symbol, text, never, any, int, float, handle, node, fn_type, opt };
+pub const Kind = enum(u8) { unit, bool, symbol, text, never, any, int, float, handle, node, fn_type, opt, @"union" };
 pub const Field = struct { name: []const u8 = "", ty: TypeId };
 pub const Desc = struct { kind: Kind, signed: bool = false, bits: u8 = 0, inner: TypeId = 0, fields: []const Field = &.{} };
 pub const MAX_META_BYTES: usize = 4 * 1024 * 1024;
@@ -111,7 +111,7 @@ pub const Table = struct {
 
     pub fn isRef(self: *const Table, id: TypeId) bool {
         return switch (self.get(id).kind) {
-            .text, .any, .node, .fn_type, .opt => true,
+            .text, .any, .node, .fn_type, .opt, .@"union" => true,
             else => false,
         };
     }
@@ -149,7 +149,7 @@ pub const Table = struct {
         return switch (d.kind) {
             .text => length,
             .node => if (d.fields.len == 0) (@as(usize, length) * self.bitWidth(d.inner) + 7) / 8 else d.fields.len * 8,
-            .any, .opt => 8,
+            .any, .opt, .@"union" => 8,
             .fn_type => (@as(usize, length) + 1) * 8,
             else => 0,
         };
@@ -160,18 +160,18 @@ pub const Table = struct {
         try cb(ctx, &v, st);
         std.mem.writeInt(u64, p[0..8], v, .little);
     }
-    pub fn forEachSlot(self: *const Table, comptime want: enum { ref, sym, all }, oty: TypeId, length: u32, pay: [*]u8, ctx: anytype, comptime cb: fn (@TypeOf(ctx), *u64, TypeId) anyerror!void) !void {
+    pub fn forEachSlot(self: *const Table, comptime want: enum { ref, all }, oty: TypeId, length: u32, pay: [*]u8, ctx: anytype, comptime cb: fn (@TypeOf(ctx), *u64, TypeId) anyerror!void) !void {
         const d = self.get(oty);
         const match = struct {
             fn f(t: *const Table, tid: TypeId) bool {
-                return want == .all or (if (want == .ref) t.isRef(tid) else tid == SYMBOL);
+                return want == .all or t.isRef(tid);
             }
         }.f;
         switch (d.kind) {
             .node => if (d.fields.len == 0) {
-                if ((want == .ref or want == .all) and self.isRef(d.inner)) {
+                if (self.isRef(d.inner)) {
                     for (0..length) |i| try visitSlot(pay + i * 8, d.inner, ctx, cb);
-                } else if ((want == .sym or want == .all) and d.inner == SYMBOL) {
+                } else if (want == .all and d.inner == SYMBOL) {
                     for (0..length) |i| {
                         var v: u64 = std.mem.readInt(u32, pay[i * 4 ..][0..4], .little);
                         try cb(ctx, &v, SYMBOL);
@@ -181,6 +181,7 @@ pub const Table = struct {
             } else for (d.fields, 0..) |f, i| if (match(self, f.ty)) try visitSlot(pay + i * 8, f.ty, ctx, cb),
             .any => if (match(self, length)) try visitSlot(pay, length, ctx, cb),
             .opt => if (match(self, d.inner)) try visitSlot(pay, d.inner, ctx, cb),
+            .@"union" => if (length < d.fields.len and match(self, d.fields[length].ty)) try visitSlot(pay, d.fields[length].ty, ctx, cb),
             .fn_type => {
                 const fp: *const @import("emit.zig").Fn = @ptrFromInt(std.mem.readInt(u64, pay[0..8], .little));
                 for (fp.captures, 0..) |ct, i| if (match(self, ct)) try visitSlot(pay + (1 + i) * 8, ct, ctx, cb);
@@ -248,8 +249,16 @@ pub const Table = struct {
                 try w.writeByte('?');
                 try self.formatType(d.inner, w);
             },
+            .@"union" => {
+                try w.writeAll("[union");
+                for (d.fields) |f| {
+                    try w.print(" :{s} ", .{f.name});
+                    try self.formatType(f.ty, w);
+                }
+                try w.writeByte(']');
+            },
             .node => if (d.fields.len == 0) {
-                try w.writeAll("[vec ");
+                try w.writeAll("[list ");
                 try self.formatType(d.inner, w);
                 try w.writeByte(']');
             } else {

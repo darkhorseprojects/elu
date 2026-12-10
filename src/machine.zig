@@ -43,7 +43,6 @@ pub const Machine = struct {
     ext_refs: std.ArrayList(u64) = .empty,
     allowance: Allowance,
     fuel: u64,
-    fuel_used: u64 = 0,
     meta_used: usize = 0,
     state: State = .ready,
     grants: Grants = elu.ALL_GRANTS,
@@ -112,11 +111,7 @@ pub const Machine = struct {
     pub fn open(rt: *elu.Runtime, src: []const u8, opts: SpawnOpts) !*Machine {
         const m = try Machine.init(rt, opts.allowance, opts.compile.grants);
         errdefer m.close();
-        var tx = m.beginMetaTx();
-        defer tx.rollback();
-        const f = try m.compileAndOwn(src, opts.compile);
-        try tx.commit();
-        try m.pushFrame(f, 0, opts.args, NONE_SLOT);
+        try m.eval(src, opts.compile, opts.args);
         return m;
     }
     pub fn ownUnit(self: *Machine, unit: *CodeUnit) !void {
@@ -203,7 +198,6 @@ pub const Machine = struct {
         if (spent == 0) return false;
         const actual = @min(spent, self.fuel);
         self.fuel -= actual;
-        self.fuel_used += actual;
         sl.quantum_left -|= spent;
         return spent > actual;
     }
@@ -211,7 +205,6 @@ pub const Machine = struct {
         if (self.settleSlice()) return error.FuelExhausted;
         if (cost > self.fuel) return error.FuelExhausted;
         self.fuel -= cost;
-        self.fuel_used += cost;
         if (self.cur_slice) |sl| {
             sl.quantum_left -|= cost;
             sl.sync(self.fuel);
@@ -226,7 +219,13 @@ pub const Machine = struct {
         if (d.kind == .opt and val.bits == 0) return;
         if (d.kind == .fn_type and elu.hostId(val.bits) != null) return if (elu.hostId(val.bits).? < self.rt.hosts.items.len) {} else error.InvalidReference;
         if (!Pool.isLive(val.bits)) return error.InvalidReference;
-        if (!types.objMatches(expected, Pool.hdr(val.bits).ty)) return error.TypeMismatch;
+        const h = Pool.hdr(val.bits);
+        if (!types.objMatches(expected, h.ty)) return error.TypeMismatch;
+        if (d.kind == .@"union") {
+            if (h.length >= d.fields.len) return error.InvalidReference;
+            const pt = d.fields[h.length].ty;
+            try self.validateValue(.{ .ty = pt, .bits = Pool.slots(val.bits)[0] }, pt);
+        }
     }
     pub fn pushFrame(self: *Machine, f: *const Fn, closure: u64, args: []const Value, ret_slot: u32) !void {
         if (f.unit.rt != self.rt) return error.InvalidReference;
@@ -303,6 +302,20 @@ pub const Machine = struct {
             dst[i] = v.bits;
         }
         return @intFromPtr(h);
+    }
+    pub fn allocBox(self: *Machine, obj_ty: TypeId, length_or_tag: u32, val_ty: TypeId, val_bits: u64) !u64 {
+        const h = try self.allocObj(obj_ty, length_or_tag, 8);
+        if (self.rt.types.isRef(val_ty)) Pool.retain(val_bits);
+        Pool.slots(@intFromPtr(h))[0] = val_bits;
+        return @intFromPtr(h);
+    }
+    pub fn allocUnion(self: *Machine, obj_ty: TypeId, tag: u32, val: Value) !u64 {
+        const types = &self.rt.types;
+        if (obj_ty >= types.count()) return error.InvalidType;
+        const d = types.get(obj_ty);
+        if (d.kind != .@"union" or tag >= d.fields.len) return error.TypeMismatch;
+        try self.validateValue(val, d.fields[tag].ty);
+        return self.allocBox(obj_ty, tag, val.ty, val.bits);
     }
     pub fn fail(self: *Machine, reason: []const u8) State {
         self.state = .{ .failed = .{ .reason = reason } };

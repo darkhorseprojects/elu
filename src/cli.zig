@@ -23,26 +23,21 @@ fn resolveDevTestType(rt: *elu.Runtime) !struct { test_ty: ty.TypeId, fn_fi: u32
     return .{ .test_ty = test_ty, .fn_fi = fn_fi, .fn_ty = td.fields[fn_fi].ty };
 }
 
-fn collectTests(rt: *const elu.Runtime, val: elu.Value, test_ty: ty.TypeId, fn_fi: u32, seen: *std.AutoHashMap(u64, void), out: *std.ArrayList(u64), alloc: std.mem.Allocator) !void {
-    if (!rt.types.isRef(val.ty) or val.bits == 0 or !Pool.isLive(val.bits)) return;
-    if (val.ty == test_ty) {
-        const cl = Pool.slots(val.bits)[fn_fi];
+const TestWalk = struct { rt: *const elu.Runtime, test_ty: ty.TypeId, fn_fi: u32, seen: *std.AutoHashMap(u64, void), out: *std.ArrayList(u64), alloc: std.mem.Allocator };
+fn collectTests(cx: TestWalk, val: elu.Value) anyerror!void {
+    if (!cx.rt.types.isRef(val.ty) or val.bits == 0 or !Pool.isLive(val.bits)) return;
+    const h = Pool.hdr(val.bits);
+    if (h.ty == cx.test_ty) {
+        const cl = Pool.slots(val.bits)[cx.fn_fi];
         if (!Pool.isLive(cl)) return error.TestFailed;
-        try out.append(alloc, cl);
-        return;
+        return cx.out.append(cx.alloc, cl);
     }
-    if ((try seen.getOrPut(val.bits)).found_existing) return;
-    const d = rt.types.get(val.ty);
-    switch (d.kind) {
-        .any => try collectTests(rt, .{ .ty = Pool.hdr(val.bits).length, .bits = Pool.slots(val.bits)[0] }, test_ty, fn_fi, seen, out, alloc),
-        .opt => try collectTests(rt, .{ .ty = d.inner, .bits = if (rt.types.isBoxedOpt(val.ty)) Pool.slots(val.bits)[0] else val.bits }, test_ty, fn_fi, seen, out, alloc),
-        .node => if (d.fields.len > 0) {
-            for (d.fields, 0..) |f, i| try collectTests(rt, .{ .ty = f.ty, .bits = Pool.slots(val.bits)[i] }, test_ty, fn_fi, seen, out, alloc);
-        } else if (rt.types.isRef(d.inner)) {
-            for (0..Pool.hdr(val.bits).length) |i| try collectTests(rt, .{ .ty = d.inner, .bits = Pool.slots(val.bits)[i] }, test_ty, fn_fi, seen, out, alloc);
-        },
-        else => {},
-    }
+    if (cx.rt.types.get(h.ty).kind == .fn_type or (try cx.seen.getOrPut(val.bits)).found_existing) return;
+    try cx.rt.types.forEachSlot(.ref, h.ty, h.length, Pool.payload(h), cx, struct {
+        fn cb(c: TestWalk, sl: *u64, st: ty.TypeId) anyerror!void {
+            try collectTests(c, .{ .ty = st, .bits = sl.* });
+        }
+    }.cb);
 }
 
 pub fn runInFileTests(rt: *elu.Runtime, src: []const u8, origin: []const u8) !u64 {
@@ -55,7 +50,7 @@ pub fn runInFileTests(rt: *elu.Runtime, src: []const u8, origin: []const u8) !u6
     defer seen.deinit();
     var cls: std.ArrayList(u64) = .empty;
     defer cls.deinit(rt.gpa);
-    try collectTests(rt, res.done, info.test_ty, info.fn_fi, &seen, &cls, rt.gpa);
+    try collectTests(.{ .rt = rt, .test_ty = info.test_ty, .fn_fi = info.fn_fi, .seen = &seen, .out = &cls, .alloc = rt.gpa }, res.done);
     for (cls.items) |cl| Pool.retain(cl);
     defer for (cls.items) |cl| m.activePool().release(&rt.types, cl);
     for (cls.items) |cl| {
@@ -80,6 +75,17 @@ fn formatValue(rt: *elu.Runtime, v: elu.Value, w: *std.Io.Writer, depth: usize) 
         .handle => try w.print("<handle {d}>", .{v.bits}),
         .opt => if (v.bits == 0) try w.writeAll("nil") else try formatValue(rt, .{ .ty = d.inner, .bits = if (rt.types.isBoxedOpt(v.ty)) Pool.slots(v.bits)[0] else v.bits }, w, depth),
         .any => try formatValue(rt, .{ .ty = Pool.hdr(v.bits).length, .bits = Pool.slots(v.bits)[0] }, w, depth),
+        .@"union" => {
+            const tag = Pool.hdr(v.bits).length;
+            if (tag < d.fields.len) {
+                try w.print("[:{s}", .{d.fields[tag].name});
+                if (d.fields[tag].ty != ty.UNIT) {
+                    try w.writeByte(' ');
+                    try formatValue(rt, .{ .ty = d.fields[tag].ty, .bits = Pool.slots(v.bits)[0] }, w, depth + 1);
+                }
+                try w.writeByte(']');
+            } else try w.writeAll("<union>");
+        },
         .fn_type => try w.writeAll("<fn>"),
         .node => {
             try w.writeByte('[');

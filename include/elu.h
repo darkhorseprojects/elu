@@ -116,6 +116,11 @@ typedef struct EluExtHost {
     uint32_t (*intern_opt)(EluRuntime *rt, uint32_t inner_ty);
     uint32_t (*intern_node)(EluRuntime *rt, const char *const *names, const uint32_t *tys, size_t count);
     int (*alloc_slots)(EluMachine *m, uint32_t ty, const EluValue *vals, size_t count, EluValue *out);
+    int (*borrow_slots)(const EluMachine *m, EluValue val, const uint64_t **out_slots, size_t *out_len);
+    uint64_t (*intern_sym)(EluRuntime *rt, const uint8_t *ptr, size_t len);
+    uint32_t (*intern_union)(EluRuntime *rt, const char *const *names, const uint32_t *tys, size_t count);
+    int (*alloc_union)(EluMachine *m, uint32_t union_ty, uint32_t tag, EluValue val, EluValue *out);
+    int (*borrow_union)(const EluMachine *m, EluValue val, uint32_t *out_tag, EluValue *out_val);
 } EluExtHost;
 
 typedef bool (*EluExtInitFn)(const EluExtHost *host);

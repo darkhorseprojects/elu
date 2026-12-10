@@ -65,6 +65,15 @@ pub const HostCtx = struct {
     stdin_buf: [4096]u8 = undefined,
     stdin_rdr: ?std.Io.File.Reader = null,
 
+    pub fn getEnv(self: *const HostCtx, alloc: std.mem.Allocator, name: []const u8) !?[]u8 {
+        if (builtin.os.tag != .windows) {
+            return if (self.environ.getPosix(name)) |v| try alloc.dupe(u8, v) else null;
+        }
+        return self.environ.getAlloc(alloc, name) catch |e| switch (e) {
+            error.EnvironmentVariableNotFound => null,
+            else => return e,
+        };
+    }
     pub fn deinit(self: *HostCtx) void {
         for (self.loaded_exts.items) |p| self.gpa.free(p);
         self.loaded_exts.deinit(self.gpa);
@@ -165,7 +174,11 @@ fn hOp(comptime k: HostOp) elu.HostFn {
                     for (hc.argv, 0..) |arg, i| Pool.slots(ptr)[i] = try m.allocBytes(ty.TEXT, arg);
                     break :blk .{ .ty = nt, .bits = ptr };
                 },
-                .env => .{ .ty = ty.TEXT, .bits = try m.allocBytes(ty.TEXT, if (builtin.os.tag != .windows) hc.environ.getPosix(try B(m, a[0])) orelse "" else "") },
+                .env => blk: {
+                    const v = try hc.getEnv(hc.gpa, try B(m, a[0]));
+                    defer if (v) |s| hc.gpa.free(s);
+                    break :blk .{ .ty = ty.TEXT, .bits = try m.allocBytes(ty.TEXT, v orelse "") };
+                },
                 .now => .{ .ty = ty.U64, .bits = @intCast(std.Io.Clock.real.now(hc.io).nanoseconds) },
                 .mono => .{ .ty = ty.U64, .bits = @intCast(std.Io.Clock.awake.now(hc.io).nanoseconds) },
                 .sleep => blk: {

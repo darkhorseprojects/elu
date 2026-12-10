@@ -54,7 +54,7 @@ fn fuzzSandboxExec(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
         const kind = rng.intRangeLessThan(u8, 0, 4);
         const src = switch (kind) {
             0 => std.fmt.bufPrint(&src_buf, "[{s} {d} {d}]", .{ op, a, b }) catch unreachable,
-            1 => std.fmt.bufPrint(&src_buf, "[let v [vec [cast {d} u64] {d} i64]] [v [cast {d} u64]]", .{ n, a, rng.intRangeAtMost(u64, 0, 220) }) catch unreachable,
+            1 => std.fmt.bufPrint(&src_buf, "[let v [repeat {d} {d} i64]] [v [cast {d} u64]]", .{ n, a, rng.intRangeAtMost(u64, 0, 220) }) catch unreachable,
             2 => std.fmt.bufPrint(&src_buf, "[let f [lambda [k i64] [if [<= k 0] 0 [f [- k 1]]] i64]] [f {d}]", .{rng.intRangeAtMost(i64, 0, 2000)}) catch unreachable,
             else => std.fmt.bufPrint(&src_buf, "[let c [spawn `[{s} {d} {d}]` nil [cast 200 u64] [cast 65536 u64]]] [step c [cast 200 u64]]", .{ op, a, b }) catch unreachable,
         };
@@ -63,7 +63,7 @@ fn fuzzSandboxExec(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
         defer m.close();
         const st = m.advance(500, null) catch continue;
         try testing.expect(st == .done or st == .failed or st == .ready);
-        try testing.expect(m.fuel_used <= budget.fuel);
+        try testing.expect(m.fuel <= budget.fuel);
         try testing.expect(m.memUsed() <= budget.bytes);
     }
 }
@@ -74,7 +74,7 @@ fn fuzzGraphDecoder(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
     var rt = try elu.Runtime.init(alloc);
     defer rt.deinit();
 
-    const mv = try rt.spawn("[let x 7] [node :v [vec [cast 4 u64] true bool] :f [lambda [y i64] [+ x y] i64]]", .{ .allowance = .{ .fuel = 50_000, .bytes = 2 * 1024 * 1024 } });
+    const mv = try rt.spawn("[let x 7] [node :v [repeat 4 true bool] :f [lambda [y i64] [+ x y] i64]]", .{ .allowance = .{ .fuel = 50_000, .bytes = 2 * 1024 * 1024 } });
     defer mv.close();
     const sv = try mv.advance(50_000, null);
     const val_snap = try elu.graph.view(alloc, mv, sv.done, .{});
