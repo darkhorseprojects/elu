@@ -1,6 +1,6 @@
 <img src="assets/elu-wordmark.svg" alt="Elu" height="200" align="left">
 
-Elu is a small, statically typed language built to embed inside other programs and run untrusted code safely at native speed. It compiles straight to machine code with no interpreter or garbage collector, enforces hard fuel and memory limits on every sandbox, runs pure work in parallel automatically, and lets you checkpoint and resume live execution anywhere.
+Elu is a small, statically typed language for running sandboxed code at native speed. It compiles straight to machine code, manages memory deterministically, enforces hard fuel and memory limits, runs pure work in parallel automatically, and checkpoints live execution so you can pause and resume anywhere.
 
 <br clear="all">
 
