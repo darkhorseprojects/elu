@@ -65,8 +65,8 @@ Packages are described by a root `pkg.elu` file (evaluated in a 0-grant sandboxe
 :version "0.1.0"
 :entry   "src/main.elu"
 :deps    [node
-  :sqlite [node :git "https://github.com/darkhorseprojects/elu-sqlite" :rev "ac89bf72ea03161d50af543914c932a0d600debf"]
-  :pa     [node :git "https://github.com/darkhorseprojects/portable-agents" :rev "77b5b6cee9490ba44006f8279d1f8192fd8f26d3"]
+  :sqlite [node :git "https://github.com/darkhorseprojects/elu-sqlite" :rev "1aeb2191b36ff969ea385fde3de9fa8110fceb51"]
+  :pa     [node :git "https://github.com/darkhorseprojects/portable-agents" :rev "cb328bebb44faaf41624e7dcdb102d1da636eff8"]
 ]
 ```
 
