@@ -4,7 +4,7 @@ pub const TypeId = u32;
 pub const UNIT: TypeId = 0;
 pub const BOOL: TypeId = 1;
 pub const SYMBOL: TypeId = 2;
-pub const TEXT: TypeId = 3;
+pub const BYTES: TypeId = 3;
 pub const NEVER: TypeId = 4;
 pub const ANY: TypeId = 5;
 pub const I64: TypeId = 6;
@@ -16,7 +16,7 @@ pub const F32: TypeId = 11;
 pub const F64: TypeId = 12;
 pub const HANDLE: TypeId = 13;
 
-pub const Kind = enum(u8) { unit, bool, symbol, text, never, any, int, float, handle, node, fn_type, opt, @"union" };
+pub const Kind = enum(u8) { unit, bool, symbol, never, any, int, float, handle, node, fn_type, opt, @"union" };
 pub const Field = struct { name: []const u8 = "", ty: TypeId };
 pub const Desc = struct { kind: Kind, signed: bool = false, bits: u8 = 0, inner: TypeId = 0, fields: []const Field = &.{} };
 pub const MAX_META_BYTES: usize = 4 * 1024 * 1024;
@@ -82,7 +82,7 @@ pub const Table = struct {
         var t: Table = .{ .gpa = gpa };
         errdefer t.deinit();
         const builtins = [_]Desc{
-            .{ .kind = .unit },              .{ .kind = .bool, .bits = 1 },    .{ .kind = .symbol, .bits = 32 },              .{ .kind = .text },
+            .{ .kind = .unit },              .{ .kind = .bool, .bits = 1 },    .{ .kind = .symbol, .bits = 32 },              .{ .kind = .node, .inner = U8 },
             .{ .kind = .never },             .{ .kind = .any },                .{ .kind = .int, .signed = true, .bits = 64 }, .{ .kind = .int, .bits = 8 },
             .{ .kind = .int, .bits = 16 },   .{ .kind = .int, .bits = 32 },    .{ .kind = .int, .bits = 64 },                 .{ .kind = .float, .bits = 32 },
             .{ .kind = .float, .bits = 64 }, .{ .kind = .handle, .bits = 64 },
@@ -111,7 +111,7 @@ pub const Table = struct {
 
     pub fn isRef(self: *const Table, id: TypeId) bool {
         return switch (self.get(id).kind) {
-            .text, .any, .node, .fn_type, .opt, .@"union" => true,
+            .any, .node, .fn_type, .opt, .@"union" => true,
             else => false,
         };
     }
@@ -147,7 +147,6 @@ pub const Table = struct {
     pub fn payloadLen(self: *const Table, oty: TypeId, length: u32) usize {
         const d = self.get(oty);
         return switch (d.kind) {
-            .text => length,
             .node => if (d.fields.len == 0) (@as(usize, length) * self.bitWidth(d.inner) + 7) / 8 else d.fields.len * 8,
             .any, .opt, .@"union" => 8,
             .fn_type => (@as(usize, length) + 1) * 8,
@@ -239,7 +238,6 @@ pub const Table = struct {
             .unit => try w.writeAll("void"),
             .bool => try w.writeAll("bool"),
             .symbol => try w.writeAll("symbol"),
-            .text => try w.writeAll("text"),
             .never => try w.writeAll("never"),
             .any => try w.writeAll("any"),
             .handle => try w.writeAll("handle"),
@@ -257,7 +255,7 @@ pub const Table = struct {
                 }
                 try w.writeByte(']');
             },
-            .node => if (d.fields.len == 0) {
+            .node => if (id == BYTES) try w.writeAll("bytes") else if (d.fields.len == 0) {
                 try w.writeAll("[list ");
                 try self.formatType(d.inner, w);
                 try w.writeByte(']');

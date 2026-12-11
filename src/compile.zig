@@ -30,8 +30,8 @@ const Res = struct { s: u16, t: TypeId, fn_meta: ?*const Fn = null, mod_types: [
 const bin_ops = std.StaticStringMap(emit.Op).initComptime(.{ .{ "+", .add }, .{ "-", .sub }, .{ "*", .mul }, .{ "/", .div }, .{ "%", .rem }, .{ "band", .band }, .{ "bor", .bor }, .{ "bxor", .bxor }, .{ "shl", .shl }, .{ "shr", .shr } });
 const CmpSpec = struct { op: emit.Op = .eq, swap: bool = false, invert: bool = false };
 const cmp_ops = std.StaticStringMap(CmpSpec).initComptime(.{ .{ "=", CmpSpec{} }, .{ "!=", CmpSpec{ .invert = true } }, .{ "<", CmpSpec{ .op = .lt } }, .{ "<=", CmpSpec{ .op = .le } }, .{ ">", CmpSpec{ .op = .lt, .swap = true } }, .{ ">=", CmpSpec{ .op = .le, .swap = true } } });
-const prim_types = std.StaticStringMap(TypeId).initComptime(.{ .{ "void", ty.UNIT }, .{ "bool", ty.BOOL }, .{ "symbol", ty.SYMBOL }, .{ "text", ty.TEXT }, .{ "never", ty.NEVER }, .{ "any", ty.ANY }, .{ "f32", ty.F32 }, .{ "f64", ty.F64 }, .{ "handle", ty.HANDLE } });
-const Prim = enum { let, type, lambda, @"if", match, @"try", import, cast, bits, list, repeat, node, put, len, copy, clone, spawn, step, view, restore, fail, @"and", @"or", not, str };
+const prim_types = std.StaticStringMap(TypeId).initComptime(.{ .{ "void", ty.UNIT }, .{ "bool", ty.BOOL }, .{ "symbol", ty.SYMBOL }, .{ "bytes", ty.BYTES }, .{ "never", ty.NEVER }, .{ "any", ty.ANY }, .{ "f32", ty.F32 }, .{ "f64", ty.F64 }, .{ "handle", ty.HANDLE } });
+const Prim = enum { let, type, lambda, @"if", match, @"try", import, cast, bits, list, repeat, node, put, len, copy, clone, spawn, step, view, restore, fail, @"and", @"or", not, join };
 const Var = struct { name: []const u8, kind: union(enum) { slot: u16, type_val: TypeId }, pure_fn: bool = false, fn_mut: u32 = 0, mod_types: []const TypeExport = &.{} };
 const ModEntry = struct { origin: []const u8, f: *emit.Fn, types: []const TypeExport = &.{} };
 
@@ -365,7 +365,7 @@ fn compileExpr(fb: *FnB, n: Node, expected: ?TypeId, tail: bool, bind_name: []co
             const target = if (inner_exp) |e| (if (types.get(e).kind == (if (n.kind == .int) ty.Kind.int else ty.Kind.float)) e else def_t) else def_t;
             break :blk .{ .s = try fb.b.allocImm(target, try parse.parseLitBits(types, n, target)), .t = target };
         },
-        .str, .raw => .{ .s = try fb.emitBytes(ty.TEXT, try parse.readTextLit(fb.arena(), n)), .t = ty.TEXT },
+        .str, .raw => .{ .s = try fb.emitBytes(ty.BYTES, try parse.readTextLit(fb.arena(), n)), .t = ty.BYTES },
         .sym => .{ .s = try fb.b.allocImm(ty.SYMBOL, try fb.ctx.rt.internSymbol(n.text)), .t = ty.SYMBOL },
         .ident => blk: {
             if (std.mem.eql(u8, n.text, "nil")) {
@@ -540,12 +540,23 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                     const v = try fb.val(args[0], ty.BOOL);
                     break :blk .{ .s = try fb.b.emitCmp(.eq, v, try fb.b.allocImm(ty.BOOL, 0)), .t = ty.BOOL };
                 },
-                .str => blk: {
-                    if (args.len == 0) break :blk .{ .s = try fb.emitBytes(ty.TEXT, ""), .t = ty.TEXT };
-                    if (args.len == 1) break :blk .{ .s = try fb.val(args[0], ty.TEXT), .t = ty.TEXT };
+                .join => blk: {
+                    const exp_vec: ?TypeId = if (expected) |et| (if (types.isVec(et)) et else null) else null;
+                    if (args.len == 0) {
+                        const vt = exp_vec orelse ty.BYTES;
+                        if (vt == ty.BYTES) break :blk .{ .s = try fb.emitBytes(ty.BYTES, ""), .t = ty.BYTES };
+                        break :blk .{ .s = try fb.emitRt(.node_dyn, vt, 0, 0, 0, 0), .t = vt };
+                    }
+                    const first = try compileExpr(fb, args[0], exp_vec, false, "");
+                    const vt = exp_vec orelse first.t;
+                    if (!types.isVec(vt)) return error.TypeMismatch;
+                    if (first.t != vt) return error.TypeMismatch;
+                    const s0 = first.s;
+                    if (args.len == 1) break :blk .{ .s = s0, .t = vt };
                     const ps = try fb.arena().alloc(u16, args.len);
-                    for (args, 0..) |an, i| ps[i] = try fb.val(an, ty.TEXT);
-                    break :blk .{ .s = try fb.emitRt(.str_cat, ty.TEXT, 0, @intCast(ps.len), @intFromPtr(ps.ptr), 0), .t = ty.TEXT };
+                    ps[0] = s0;
+                    for (args[1..], 1..) |an, i| ps[i] = try fb.val(an, vt);
+                    break :blk .{ .s = try fb.emitRt(.join, vt, 0, @intCast(ps.len), @intFromPtr(ps.ptr), 0), .t = vt };
                 },
                 .let, .type => blk: {
                     if (args.len != 2) return error.SyntaxError;
@@ -691,7 +702,7 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                 .len => blk: {
                     if (args.len != 1) return error.SyntaxError;
                     const obj = try fb.val(args[0], null);
-                    if (fb.b.slotTy(obj) != ty.TEXT and !types.isVec(fb.b.slotTy(obj))) return error.TypeMismatch;
+                    if (!types.isVec(fb.b.slotTy(obj))) return error.TypeMismatch;
                     break :blk .{ .s = try fb.b.emitLen(obj), .t = ty.U64 };
                 },
                 .view => blk: {
@@ -719,7 +730,7 @@ fn compileList(fb: *FnB, node: Node, expected: ?TypeId, tail: bool, bind_name: [
                 .spawn => blk: {
                     if (args.len != 4) return error.SyntaxError;
                     const av = try fb.arena().alloc(u16, 4);
-                    for ([_]?TypeId{ ty.TEXT, null, ty.U64, ty.U64 }, 0..) |et, i| av[i] = try fb.val(args[i], et);
+                    for ([_]?TypeId{ ty.BYTES, null, ty.U64, ty.U64 }, 0..) |et, i| av[i] = try fb.val(args[i], et);
                     const et = fb.b.slotTy(av[1]);
                     if (et != ty.UNIT and !types.isRecord(et)) return error.TypeMismatch;
                     break :blk .{ .s = try fb.emitRt(.spawn, ty.HANDLE, 0, 0, @intFromPtr(av.ptr), 0), .t = ty.HANDLE };
@@ -780,8 +791,8 @@ fn stepGet(fb: *FnB, obj: u16, kn: Node) CompileError!Res {
     const types = &fb.ctx.rt.types;
     const ot = fb.b.slotTy(obj);
     const od = types.get(ot);
-    if (ot == ty.TEXT or types.isVec(ot)) {
-        const et = if (ot == ty.TEXT) ty.U8 else od.inner;
+    if (types.isVec(ot)) {
+        const et = od.inner;
         return .{ .s = try fb.emitRt(.get, et, obj, try fb.val(kn, ty.U64), 0, 0), .t = et };
     }
     const fi = try resolveFieldKey(types, ot, kn);
@@ -997,7 +1008,7 @@ fn compileMatch(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool) Com
     const sv = try fb.val(args[0], null);
     const st = fb.b.slotTy(sv);
     const sd = types.get(st);
-    if (sd.kind != .@"union" and sd.kind != .opt and sd.kind != .int and sd.kind != .bool and sd.kind != .symbol and sd.kind != .text) return error.TypeMismatch;
+    if (sd.kind != .@"union" and sd.kind != .opt and sd.kind != .int and sd.kind != .bool and sd.kind != .symbol and st != ty.BYTES) return error.TypeMismatch;
 
     const pairs = args[1..];
     const n_arms = pairs.len / 2;
@@ -1059,11 +1070,11 @@ fn compileMatch(fb: *FnB, args: []const Node, expected: ?TypeId, tail: bool) Com
                 if (!last_arm) br_off = try fb.b.emitBrFalse(sv);
             } else return error.SyntaxError;
         } else {
-            const ks: u16 = if (sd.kind == .text) blk: {
+            const ks: u16 = if (st == ty.BYTES) blk: {
                 const bs = try parse.readTextLit(fb.arena(), pat);
                 for (seen_strs.items) |prev| if (std.mem.eql(u8, prev, bs)) return error.InvalidForm;
                 try seen_strs.append(fb.arena(), bs);
-                break :blk try fb.emitBytes(ty.TEXT, bs);
+                break :blk try fb.emitBytes(ty.BYTES, bs);
             } else blk: {
                 const kb: u64 = switch (sd.kind) {
                     .int => if (pat.kind == .int) try parse.parseLitBits(types, pat, st) else return error.TypeMismatch,

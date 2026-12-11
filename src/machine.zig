@@ -267,7 +267,6 @@ pub const Machine = struct {
     }
     pub fn allocBytes(self: *Machine, str_ty: TypeId, bytes: []const u8) !u64 {
         if (bytes.len > std.math.maxInt(u32)) return error.MemoryExhausted;
-        if (str_ty == ty.TEXT and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         const h = try self.allocObj(str_ty, @intCast(bytes.len), bytes.len);
         if (bytes.len > 0) @memcpy(Pool.payload(h)[0..bytes.len], bytes);
         return @intFromPtr(h);

@@ -33,7 +33,7 @@ test "oracle 1: ownership, acyclicity, zero-leak unwind, and ELUG v1 round-trips
 
     // 1a. Normal allocation, clone, closures, and deep recursion release cleanly on close
     const v1 = try runDone(&rt,
-        \\[let v [repeat 8 "hi" text]]
+        \\[let v [repeat 8 "hi" bytes]]
         \\[let v2 [clone v]]
         \\[put v2 [cast 0 u64] "bye"]
         \\[let f [lambda [x i64] [+ x [cast [len v2] i64]] i64]]
@@ -57,8 +57,8 @@ test "oracle 1: ownership, acyclicity, zero-leak unwind, and ELUG v1 round-trips
 
     // 1c. All failure paths unwind live frames/heap objects with zero leaks (Machine.close asserts pool.used == 0)
     try testing.expectEqualStrings("boom", try runFail(&rt, "[let s \"live\"] [fail :boom]", std_budget));
-    try testing.expectEqualStrings("DivByZero", try runFail(&rt, "[let v [repeat 4 \"x\" text]] [/ 1 0]", std_budget));
-    try testing.expectEqualStrings("OutOfBounds", try runFail(&rt, "[let v [repeat 2 \"x\" text]] [v [cast 5 u64]]", std_budget));
+    try testing.expectEqualStrings("DivByZero", try runFail(&rt, "[let v [repeat 4 \"x\" bytes]] [/ 1 0]", std_budget));
+    try testing.expectEqualStrings("OutOfBounds", try runFail(&rt, "[let v [repeat 2 \"x\" bytes]] [v [cast 5 u64]]", std_budget));
     try testing.expectEqualStrings("fuel exhausted", try runFail(&rt, "[let f [lambda [n i64] [if [= n 0] 0 [f [- n 1]]] i64]] [f 100000]", .{ .fuel = 500, .bytes = 1024 * 1024 }));
     try testing.expectEqualStrings("MemoryExhausted", try runFail(&rt, "[repeat 100000 0 i64]", .{ .fuel = 500_000, .bytes = 64 * 1024 }));
 
@@ -195,7 +195,6 @@ test "oracle 3: capability authority, spawn isolation, handles, scalar & UTF-8 i
     try testing.expectEqual(@as(i64, -3), @as(i64, @bitCast(v_norm.bits)));
     const m_utf = try elu.Machine.init(&rt, budget, 0);
     defer m_utf.close();
-    try testing.expectError(error.InvalidUtf8, m_utf.allocBytes(elu.ty.TEXT, &.{ 0xff, 0xfe }));
 }
 
 test "oracle 4: 1-arg pkg import and compile-time type exports" {
@@ -244,7 +243,7 @@ test "oracle 5: iterative deep-chain RC release and u32 RC saturation pin" {
 
     // 5b. RC saturation pin: maxInt(u32) never wraps on retain or decrements on release
     var pool: elu.Pool = .{ .gpa = testing.allocator };
-    const h = try pool.alloc(elu.ty.TEXT, 2, 2, 4096);
+    const h = try pool.alloc(elu.ty.BYTES, 2, 2, 4096);
     h.rc = std.math.maxInt(u32);
     elu.Pool.retain(@intFromPtr(h));
     try testing.expectEqual(std.math.maxInt(u32), h.rc);
@@ -263,7 +262,7 @@ test "oracle6: union, match, try, flat if, list, repeat, logic, str, and ELUG v1
 
     // 6a. Union construct (explicit + inferred) & exhaustive match + equality
     try testing.expectEqual(@as(u64, 42), (try runDone(&rt,
-        \\[type Val [union :null void :int i64 :text text]]
+        \\[type Val [union :null void :int i64 :text bytes]]
         \\[let eval [lambda [v Val]
         \\  [match v
         \\    [:null]   0
@@ -284,8 +283,8 @@ test "oracle6: union, match, try, flat if, list, repeat, logic, str, and ELUG v1
         \\    [> x 0] 1
         \\    0]
         \\  i64]]
-        \\[let opt [[lambda [] [if true nil "x"] ?text]]]
-        \\[let s [str "a" "-" [or opt "b"] "-" "c"]]
+        \\[let opt [[lambda [] [if true nil "x"] ?bytes]]]
+        \\[let s [join "a" "-" [or opt "b"] "-" "c"]]
         \\[if [and [= [sign 9] 1] [= [sign -3] -1] [= [sign 0] 0] [>= 5 5] [= s "a-b-c"]] 1 0]
     , std_budget)).bits);
 
@@ -320,9 +319,32 @@ test "oracle6: union, match, try, flat if, list, repeat, logic, str, and ELUG v1
 
     // 6e. ELUG v1 union round-trip (with ref payload) + RC cleanup
     try testing.expectEqual(@as(u64, 5), (try runDone(&rt,
-        \\[type Val [union :null void :text text]]
+        \\[type Val [union :null void :text bytes]]
         \\[let raw [view [Val :text "hello"]]]
         \\[let v2 [restore raw Val]]
         \\[match v2 [:text s] [cast [len s] i64] [:null] 0]
     , std_budget)).bits);
+}
+
+test "bytes alias and generalized join" {
+    var rt = try elu.Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const budget = elu.Allowance{ .fuel = 500_000, .bytes = 4 * 1024 * 1024 };
+
+    // bytes == [list u8], direct indexing, zero-copy join
+    const r1 = try runDone(&rt,
+        \\[let a "hel"]
+        \\[let b [list [cast 108 u8] [cast 111 u8]]]
+        \\[let c [join a b "!"]]
+        \\[and [= c "hello!"] [= [c 0] 104] [= [len c] 6]]
+    , budget);
+    try testing.expectEqual(@as(u64, 1), r1.bits);
+
+    // generalized join on [list i64] and bit-packed [list bool]
+    const r2 = try runDone(&rt,
+        \\[let xs [join [list 1 2] [list 3 4 5]]]
+        \\[let bs [join [list true false] [list true]]]
+        \\[and [= [len xs] 5] [= [xs 4] 5] [= [len bs] 3] [bs 0] [not [bs 1]] [bs 2]]
+    , budget);
+    try testing.expectEqual(@as(u64, 1), r2.bits);
 }

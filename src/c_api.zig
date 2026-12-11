@@ -272,7 +272,7 @@ export fn elu_stack_trace(m: ?*const elu.Machine, buf: ?[*]u8, buf_len: usize) u
     return n;
 }
 export fn elu_alloc_text(m: ?*elu.Machine, data: ?[*]const u8, len: usize, out: ?*CValue) c_int {
-    return allocBufC(m orelse return -1, ty.TEXT, data, len, out orelse return -1);
+    return allocBufC(m orelse return -1, ty.BYTES, data, len, out orelse return -1);
 }
 export fn elu_borrow_text(m: ?*const elu.Machine, val: CValue, out_ptr: ?*[*]const u8, out_len: ?*usize) c_int {
     const bs = elu.Runtime.borrowBytes(m orelse return -1, val) catch return -1;

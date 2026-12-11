@@ -9,7 +9,7 @@ fn fuzzCompile(alloc: std.mem.Allocator, seed: u64, iters: usize) !void {
         "[",     "]",     " ",      "\n",    "let ",  "lambda ",  "if ",    "cond ",                "case ", "vec ",  "node ", "put ",
         "cast ", "bits ", "spawn ", "step ", "view ", "restore ", "fail ",  "import ",              "+ ",    "/ ",    "= ",    "x",
         "y",     "f",     ":a",     ":b",    "0",     "1",        "-1",     "99999999999999999999", "1.5",   "true",  "nil",   "i64",
-        "u8",    "f64",   "?i64",   "text",  "any",   "handle",   "\"hi\"", "\"\\x\"",              "`raw`", "``r``", "#c\n",
+        "u8",    "f64",   "?i64",   "bytes", "any",   "handle",   "\"hi\"", "\"\\x\"",              "`raw`", "``r``", "#c\n",
     };
     var buf: [256]u8 = undefined;
     var rt = try elu.Runtime.init(alloc);

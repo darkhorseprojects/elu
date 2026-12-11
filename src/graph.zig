@@ -113,7 +113,11 @@ fn readTypes(rt: *elu.Runtime, alloc: std.mem.Allocator, rd: *Reader, ntypes: u3
             fs[fi] = .{ .name = fnm, .ty = tmap[ft_i] };
         }
         tmap[i] = switch (kind) {
-            .unit, .bool, .symbol, .text, .never, .any => @backingInt(kind),
+            .unit => ty.UNIT,
+            .bool => ty.BOOL,
+            .symbol => ty.SYMBOL,
+            .never => ty.NEVER,
+            .any => ty.ANY,
             .int => try rt.types.internInt(tw.signed, tw.bits),
             .float => if (tw.bits == 32) ty.F32 else if (tw.bits == 64) ty.F64 else return error.MalformedGraph,
             .opt => try rt.types.internOpt(inner),
@@ -360,7 +364,7 @@ fn decodeCommon(m: *Machine, alloc: std.mem.Allocator, rd: *Reader, hdr: Hdr) !D
         const od = types.get(oty);
         if (!types.isRef(oty) or (od.kind == .opt and (!types.isBoxedOpt(oty) or len != 1)) or (types.isRecord(oty) and len != od.fields.len) or (od.kind == .@"union" and len >= od.fields.len) or (od.kind == .any and (len >= tmap.len or tmap[len] == ty.NEVER))) return error.MalformedGraph;
         const real_len: u32 = if (od.kind == .any) tmap[len] else len;
-        if (pay.len != types.payloadLen(oty, real_len) or (oty == ty.TEXT and !std.unicode.utf8ValidateSlice(pay))) return error.MalformedGraph;
+        if (pay.len != types.payloadLen(oty, real_len)) return error.MalformedGraph;
         if (types.isVec(oty) and od.inner == ty.BOOL and pay.len > 0) {
             const rem: u3 = @intCast(real_len & 7);
             if (rem != 0 and (pay[pay.len - 1] >> rem) != 0) return error.MalformedGraph;

@@ -71,7 +71,6 @@ fn formatValue(rt: *elu.Runtime, v: elu.Value, w: *std.Io.Writer, depth: usize) 
         .int => if (d.signed) try w.print("{d}", .{@as(i64, @bitCast(v.bits))}) else try w.print("{d}", .{v.bits}),
         .float => try w.print("{d}", .{if (d.bits == 32) @as(f64, @as(f32, @bitCast(@as(u32, @truncate(v.bits))))) else @as(f64, @bitCast(v.bits))}),
         .symbol => if (v.bits < rt.symCount()) try w.print(":{s}", .{rt.sym(@intCast(v.bits))}) else try w.print(":{d}", .{v.bits}),
-        .text => if (depth > 0) try w.print("\"{s}\"", .{Pool.bytes(v.bits)}) else try w.writeAll(Pool.bytes(v.bits)),
         .handle => try w.print("<handle {d}>", .{v.bits}),
         .opt => if (v.bits == 0) try w.writeAll("nil") else try formatValue(rt, .{ .ty = d.inner, .bits = if (rt.types.isBoxedOpt(v.ty)) Pool.slots(v.bits)[0] else v.bits }, w, depth),
         .any => try formatValue(rt, .{ .ty = Pool.hdr(v.bits).length, .bits = Pool.slots(v.bits)[0] }, w, depth),
@@ -88,6 +87,20 @@ fn formatValue(rt: *elu.Runtime, v: elu.Value, w: *std.Io.Writer, depth: usize) 
         },
         .fn_type => try w.writeAll("<fn>"),
         .node => {
+            if (v.ty == ty.BYTES) {
+                const bs = Pool.bytes(v.bits);
+                if (depth == 0) try w.writeAll(bs) else if (std.unicode.utf8ValidateSlice(bs)) try w.print("\"{s}\"", .{bs}) else {
+                    try w.writeByte('[');
+                    const n = @min(bs.len, 16);
+                    for (0..n) |i| {
+                        if (i > 0) try w.writeByte(' ');
+                        try w.print("{d}", .{bs[i]});
+                    }
+                    if (bs.len > n) try w.writeAll(" ...");
+                    try w.writeByte(']');
+                }
+                return;
+            }
             try w.writeByte('[');
             const h = Pool.hdr(v.bits);
             if (d.fields.len > 0) {

@@ -11,7 +11,7 @@ const Fn = emit.Fn;
 const Machine = elu.Machine;
 const Value = elu.Value;
 
-pub const OpTag = enum(u8) { bin, bytes, str_cat, load_cap, load_self, closure, cast, opt_wrap, node_dyn, node_fix, get, set, copy, clone, vector, retain_mov, field_get, field_set, tail_prep, call, par_group, spawn, step, view, restore, fail };
+pub const OpTag = enum(u8) { bin, bytes, join, load_cap, load_self, closure, cast, opt_wrap, node_dyn, node_fix, get, set, copy, clone, vector, retain_mov, field_get, field_set, tail_prep, call, par_group, spawn, step, view, restore, fail };
 pub const ParGroupSpec = struct { callees: []const u16, arg_lists: []const []const u16, dsts: []const u16 };
 
 pub fn packInt(d: ty.Desc, v: i128) !u64 {
@@ -103,7 +103,7 @@ inline fn applyFltOp(comptime T: type, op: emit.Op, a: T, b: T) T {
 }
 fn evalBin(types: *const ty.Table, op: emit.Op, t: TypeId, a: u64, b: u64) !u64 {
     const d = types.get(t);
-    if (op == .eq and (d.kind == .text or (d.kind == .node and d.fields.len == 0 and d.inner == ty.U8))) return @intFromBool(std.mem.eql(u8, Pool.bytes(a), Pool.bytes(b)));
+    if (op == .eq and t == ty.BYTES) return @intFromBool(std.mem.eql(u8, Pool.bytes(a), Pool.bytes(b)));
     if (d.kind == .float) {
         const fa = unpackFlt(d.bits, a);
         const fb = unpackFlt(d.bits, b);
@@ -174,8 +174,6 @@ fn evalCast(m: *Machine, st: TypeId, dt: TypeId, raw: u64) !u64 {
     }
     const sd = types.get(st);
     const dd = types.get(dt);
-    if (sd.kind == .text and types.isVec(dt) and dd.inner == ty.U8) return m.allocBytes(dt, Pool.bytes(raw));
-    if (types.isVec(st) and sd.inner == ty.U8 and dd.kind == .text) return m.allocBytes(ty.TEXT, Pool.bytes(raw));
     if (sd.kind == .int and dd.kind == .int) return ty.normScalar(dd, raw);
     if (sd.kind == .bool and dd.kind == .int) return raw & 1;
     if (sd.kind == .int and dd.kind == .bool) return @intFromBool(raw != 0);
@@ -376,19 +374,43 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
         },
         .bin => try evalBin(types, @fromBackingInt(@as(u8, @truncate(b))), fr.func.slots[a], s[a], s[x]),
         .bytes => try m.allocBytes(@intCast(x), @as([*]const u8, @ptrFromInt(b))[0..@intCast(c)]),
-        .str_cat => blk: {
+        .join => blk: {
+            const dt = fr.func.slots[dst];
+            const dd = types.get(dt);
             const parts: [*]const u16 = @ptrFromInt(b);
             var total: usize = 0;
             for (0..x) |i| total += Pool.hdr(s[parts[i]]).length;
             if (total > std.math.maxInt(u32)) return error.MemoryExhausted;
-            const h = try m.allocObj(ty.TEXT, @intCast(total), total);
+            const pay_len = types.payloadLen(dt, @intCast(total));
+            const h = try m.allocObj(dt, @intCast(total), pay_len);
             const dst_p = Pool.payload(h);
-            var off: usize = 0;
-            for (0..x) |i| {
-                const bs = Pool.bytes(s[parts[i]]);
-                if (bs.len > 0) {
-                    @memcpy(dst_p[off .. off + bs.len], bs);
-                    off += bs.len;
+            const bw = types.bitWidth(dd.inner);
+            const is_ref = types.isRef(dd.inner);
+            if (bw >= 8 and bw % 8 == 0) {
+                const esz = bw / 8;
+                var off: usize = 0;
+                for (0..x) |i| {
+                    const ph = Pool.hdr(s[parts[i]]);
+                    const n: usize = ph.length;
+                    if (n > 0) {
+                        const nb = n * esz;
+                        const src_p = Pool.payload(ph);
+                        @memcpy(dst_p[off .. off + nb], src_p[0..nb]);
+                        if (is_ref) {
+                            const sl: [*]const u64 = @ptrCast(@alignCast(src_p));
+                            for (0..n) |j| Pool.retain(sl[j]);
+                        }
+                        off += nb;
+                    }
+                }
+            } else {
+                var off: usize = 0;
+                for (0..x) |i| {
+                    const ph = Pool.hdr(s[parts[i]]);
+                    const n: usize = ph.length;
+                    const src_p = Pool.payload(ph);
+                    for (0..n) |j| writeElem(dst_p, bw, off + j, readPacked(types, dd.inner, src_p, j));
+                    off += n;
                 }
             }
             break :blk @intFromPtr(h);
@@ -448,7 +470,6 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
         .get => blk: {
             const h = Pool.hdr(s[a]);
             if (s[x] >= h.length) return error.OutOfBounds;
-            if (h.ty == ty.TEXT) break :blk Pool.payload(h)[@intCast(s[x])];
             const et = types.get(h.ty).inner;
             const v = readPacked(types, et, Pool.payload(h), @intCast(s[x]));
             if (types.isRef(et)) Pool.retain(v);
@@ -544,7 +565,7 @@ fn execOp(m: *Machine, tag: OpTag, dst: u16, a: u16, x: u16, b: u64, c: u64) !u3
                 .ready => "ready",
                 .yield => "yield",
                 .failed => |fi| fblk: {
-                    sv = try boxAnyConsume(m, .{ .ty = ty.TEXT, .bits = try m.allocBytes(ty.TEXT, fi.reason) });
+                    sv = try boxAnyConsume(m, .{ .ty = ty.BYTES, .bits = try m.allocBytes(ty.BYTES, fi.reason) });
                     m.reclaimHandle(s[a]);
                     break :fblk "failed";
                 },

@@ -15,7 +15,7 @@ Elu enforces memory safety, deterministic teardown, resource conservation, and c
 2. **Total Boundary Validation (`src/parse.zig`, `src/machine.zig`, `src/graph.zig`, `src/c_api.zig`)**
    - Untrusted inputs from source text, `ELUG` v1 bytes, and C/extension callers are validated at entry before mutating runtime state or executing native code.
    - `Machine.validateValue` validates `expected < types.count()`, exact `TypeId` match, scalar normalization (`normScalar`), live heap pointer alignment/RC (`Pool.isLive`), host handle bounds, and `objMatches`.
-   - `ELUG` v1 decoding (`decodeCommon`) validates magic/version/kind/counts, UTF-8 text/symbols/field names, boxed-opt/union (tag `< fields.len`)/record/any/bool-vec payload lengths and padding bits, non-`never` `any` payloads, closure `(unit, fn)` indices and signatures, and runs a single O(V+E) 3-color DFS pass that simultaneously decodes slots, rejects cycles, and caps graph depth at `64`.
+   - `ELUG` v1 decoding (`decodeCommon`) validates magic/version/kind/counts, UTF-8 symbols/field names, boxed-opt/union (tag `< fields.len`)/record/any/bool-vec payload lengths and padding bits, non-`never` `any` payloads, closure `(unit, fn)` indices and signatures, and runs a single O(V+E) 3-color DFS pass that simultaneously decodes slots, rejects cycles, and caps graph depth at `64`.
 
 3. **Resource Conservation & Monotonic Attenuation (`src/machine.zig`, `src/ops.zig`, `src/graph.zig`, `src/emit.zig`)**
    - Fuel, heap bytes, metadata bytes (`MAX_META_BYTES`), and executable code bytes (`MAX_CODE_BYTES`) are charged *before* allocation or bulk work (`node_dyn`, `copy`, `vector`, `allocObj`, `CodeUnit.seal`).

@@ -198,9 +198,8 @@ pub const Runtime = struct {
     pub fn restore(self: *Runtime, bytes: []const u8, allowance: Allowance) !*Machine {
         return graph.restoreMachine(self, bytes, allowance);
     }
-    pub fn borrowBytes(m: *const Machine, val: Value) ![]const u8 {
-        const d = m.rt.types.get(val.ty);
-        if (d.kind != .text and !(m.rt.types.isVec(val.ty) and d.inner == ty.U8)) return error.TypeMismatch;
+    pub fn borrowBytes(_: *const Machine, val: Value) ![]const u8 {
+        if (val.ty != ty.BYTES) return error.TypeMismatch;
         return if (Pool.isLive(val.bits) and Pool.hdr(val.bits).ty == val.ty) Pool.bytes(val.bits) else error.InvalidReference;
     }
 };

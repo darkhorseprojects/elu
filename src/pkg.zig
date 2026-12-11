@@ -13,7 +13,7 @@ pub const Manifest = struct { name: []const u8 = "", version: []const u8 = "0.1.
 
 fn fieldStr(rt: *const elu.Runtime, alloc: std.mem.Allocator, ptr: u64, nty: ty.TypeId, key: []const u8) !?[]const u8 {
     const fi = rt.types.fieldIndex(nty, key) orelse return null;
-    if (rt.types.get(nty).fields[fi].ty != ty.TEXT) return null;
+    if (rt.types.get(nty).fields[fi].ty != ty.BYTES) return null;
     const raw = Pool.slots(ptr)[fi];
     return if (raw != 0 and Pool.isLive(raw)) try alloc.dupe(u8, Pool.bytes(raw)) else null;
 }

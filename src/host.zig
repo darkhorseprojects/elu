@@ -124,7 +124,7 @@ fn hOp(comptime k: HostOp) elu.HostFn {
                     const data = try cwd.readFileAlloc(hc.io, try B(m, a[0]), hc.gpa, .limited(@intCast(m.availHeapBudget())));
                     defer hc.gpa.free(data);
                     try m.chargeFuel(1 + data.len / 64);
-                    break :blk .{ .ty = ty.TEXT, .bits = try m.allocBytes(ty.TEXT, data) };
+                    break :blk .{ .ty = ty.BYTES, .bits = try m.allocBytes(ty.BYTES, data) };
                 },
                 .fs_stat => .{ .ty = ty.I64, .bits = @bitCast(if (cwd.statFile(hc.io, try B(m, a[0]), .{})) |st| @as(i64, @intCast(st.size)) else |_| -1) },
                 .fs_exists => okBool(cwd.statFile(hc.io, try B(m, a[0]), .{})),
@@ -141,7 +141,7 @@ fn hOp(comptime k: HostOp) elu.HostFn {
                     try m.chargeFuel(1 + data.len / 32);
                     var d: [32]u8 = undefined;
                     std.crypto.hash.sha2.Sha256.hash(data, &d, .{});
-                    break :blk .{ .ty = ty.TEXT, .bits = try m.allocBytes(ty.TEXT, &std.fmt.bytesToHex(d, .lower)) };
+                    break :blk .{ .ty = ty.BYTES, .bits = try m.allocBytes(ty.BYTES, &std.fmt.bytesToHex(d, .lower)) };
                 },
                 .entropy => blk: {
                     if (a[0].bits > m.availHeapBudget() or a[0].bits > std.math.maxInt(u32)) return error.MemoryExhausted;
@@ -164,20 +164,20 @@ fn hOp(comptime k: HostOp) elu.HostFn {
                     defer if (owned) |s| hc.gpa.free(s);
                     const line = std.mem.trimEnd(u8, owned orelse "", "\r");
                     try m.chargeFuel(1 + line.len / 64);
-                    break :blk .{ .ty = ty.TEXT, .bits = try m.allocBytes(ty.TEXT, line) };
+                    break :blk .{ .ty = ty.BYTES, .bits = try m.allocBytes(ty.BYTES, line) };
                 },
                 .args => blk: {
                     try m.chargeFuel(1 + hc.argv.len);
-                    const nt = try m.rt.types.internNode(ty.TEXT);
+                    const nt = try m.rt.types.internNode(ty.BYTES);
                     const ptr = @intFromPtr(try m.allocObj(nt, @intCast(hc.argv.len), hc.argv.len * 8));
                     errdefer m.activePool().release(&m.rt.types, ptr);
-                    for (hc.argv, 0..) |arg, i| Pool.slots(ptr)[i] = try m.allocBytes(ty.TEXT, arg);
+                    for (hc.argv, 0..) |arg, i| Pool.slots(ptr)[i] = try m.allocBytes(ty.BYTES, arg);
                     break :blk .{ .ty = nt, .bits = ptr };
                 },
                 .env => blk: {
                     const v = try hc.getEnv(hc.gpa, try B(m, a[0]));
                     defer if (v) |s| hc.gpa.free(s);
-                    break :blk .{ .ty = ty.TEXT, .bits = try m.allocBytes(ty.TEXT, v orelse "") };
+                    break :blk .{ .ty = ty.BYTES, .bits = try m.allocBytes(ty.BYTES, v orelse "") };
                 },
                 .now => .{ .ty = ty.U64, .bits = @intCast(std.Io.Clock.real.now(hc.io).nanoseconds) },
                 .mono => .{ .ty = ty.U64, .bits = @intCast(std.Io.Clock.awake.now(hc.io).nanoseconds) },
@@ -214,7 +214,7 @@ fn hOp(comptime k: HostOp) elu.HostFn {
                     defer hc.gpa.free(buf);
                     const n = st.rdr.?.interface.readSliceShort(buf) catch return error.ReadFailed;
                     try m.chargeFuel(1 + n / 64);
-                    const rty = if (k == .net_read) ty.TEXT else try m.rt.types.internNode(ty.U8);
+                    const rty = if (k == .net_read) ty.BYTES else try m.rt.types.internNode(ty.U8);
                     break :blk .{ .ty = rty, .bits = try m.allocBytes(rty, buf[0..n]) };
                 },
                 .net_write, .net_write_bytes => blk: {
@@ -263,21 +263,21 @@ fn resolveSource(p: *anyopaque, caller_origin: []const u8, space: []const u8, na
 pub fn registerAll(rt: *elu.Runtime, hc: *HostCtx) !void {
     hc.rt = rt;
     const u8v = try rt.types.internNode(ty.U8);
-    const txtv = try rt.types.internNode(ty.TEXT);
+    const txtv = try rt.types.internNode(ty.BYTES);
     const entries = .{
-        .{ "fs/read", &[_]ty.TypeId{ty.TEXT}, ty.TEXT, .fs_read },                         .{ "fs/write", &[_]ty.TypeId{ ty.TEXT, ty.TEXT }, ty.BOOL, .fs_write },
-        .{ "fs/exists", &[_]ty.TypeId{ty.TEXT}, ty.BOOL, .fs_exists },                     .{ "fs/mkdir", &[_]ty.TypeId{ty.TEXT}, ty.BOOL, .fs_mkdir },
-        .{ "fs/remove", &[_]ty.TypeId{ty.TEXT}, ty.BOOL, .fs_remove },                     .{ "fs/rename", &[_]ty.TypeId{ ty.TEXT, ty.TEXT }, ty.BOOL, .fs_rename },
-        .{ "fs/stat-size", &[_]ty.TypeId{ty.TEXT}, ty.I64, .fs_stat },                     .{ "crypto/sha256", &[_]ty.TypeId{ty.TEXT}, ty.TEXT, .sha256 },
-        .{ "sys/entropy", &[_]ty.TypeId{ty.U64}, u8v, .entropy },                          .{ "sys/write", &[_]ty.TypeId{ty.TEXT}, ty.UNIT, .write },
-        .{ "sys/read-line", &[_]ty.TypeId{}, ty.TEXT, .read_line },                        .{ "sys/args", &[_]ty.TypeId{}, txtv, .args },
-        .{ "sys/env", &[_]ty.TypeId{ty.TEXT}, ty.TEXT, .env },                             .{ "sys/now", &[_]ty.TypeId{}, ty.U64, .now },
+        .{ "fs/read", &[_]ty.TypeId{ty.BYTES}, ty.BYTES, .fs_read },                       .{ "fs/write", &[_]ty.TypeId{ ty.BYTES, ty.BYTES }, ty.BOOL, .fs_write },
+        .{ "fs/exists", &[_]ty.TypeId{ty.BYTES}, ty.BOOL, .fs_exists },                    .{ "fs/mkdir", &[_]ty.TypeId{ty.BYTES}, ty.BOOL, .fs_mkdir },
+        .{ "fs/remove", &[_]ty.TypeId{ty.BYTES}, ty.BOOL, .fs_remove },                    .{ "fs/rename", &[_]ty.TypeId{ ty.BYTES, ty.BYTES }, ty.BOOL, .fs_rename },
+        .{ "fs/stat-size", &[_]ty.TypeId{ty.BYTES}, ty.I64, .fs_stat },                    .{ "crypto/sha256", &[_]ty.TypeId{ty.BYTES}, ty.BYTES, .sha256 },
+        .{ "sys/entropy", &[_]ty.TypeId{ty.U64}, u8v, .entropy },                          .{ "sys/write", &[_]ty.TypeId{ty.BYTES}, ty.UNIT, .write },
+        .{ "sys/read-line", &[_]ty.TypeId{}, ty.BYTES, .read_line },                       .{ "sys/args", &[_]ty.TypeId{}, txtv, .args },
+        .{ "sys/env", &[_]ty.TypeId{ty.BYTES}, ty.BYTES, .env },                           .{ "sys/now", &[_]ty.TypeId{}, ty.U64, .now },
         .{ "sys/monotonic", &[_]ty.TypeId{}, ty.U64, .mono },                              .{ "sys/sleep", &[_]ty.TypeId{ty.U64}, ty.UNIT, .sleep },
-        .{ "net/connect", &[_]ty.TypeId{ ty.TEXT, ty.U16 }, ty.HANDLE, .net_connect },     .{ "net/listen", &[_]ty.TypeId{ ty.TEXT, ty.U16 }, ty.HANDLE, .net_listen },
-        .{ "net/accept", &[_]ty.TypeId{ty.HANDLE}, ty.HANDLE, .net_accept },               .{ "net/read", &[_]ty.TypeId{ ty.HANDLE, ty.U64 }, ty.TEXT, .net_read },
-        .{ "net/write", &[_]ty.TypeId{ ty.HANDLE, ty.TEXT }, ty.I64, .net_write },         .{ "net/read-bytes", &[_]ty.TypeId{ ty.HANDLE, ty.U64 }, u8v, .net_read_bytes },
+        .{ "net/connect", &[_]ty.TypeId{ ty.BYTES, ty.U16 }, ty.HANDLE, .net_connect },    .{ "net/listen", &[_]ty.TypeId{ ty.BYTES, ty.U16 }, ty.HANDLE, .net_listen },
+        .{ "net/accept", &[_]ty.TypeId{ty.HANDLE}, ty.HANDLE, .net_accept },               .{ "net/read", &[_]ty.TypeId{ ty.HANDLE, ty.U64 }, ty.BYTES, .net_read },
+        .{ "net/write", &[_]ty.TypeId{ ty.HANDLE, ty.BYTES }, ty.I64, .net_write },        .{ "net/read-bytes", &[_]ty.TypeId{ ty.HANDLE, ty.U64 }, u8v, .net_read_bytes },
         .{ "net/write-bytes", &[_]ty.TypeId{ ty.HANDLE, u8v }, ty.I64, .net_write_bytes }, .{ "net/close", &[_]ty.TypeId{ty.HANDLE}, ty.UNIT, .net_close },
-        .{ "proc/run", &[_]ty.TypeId{ty.TEXT}, ty.I64, .proc },
+        .{ "proc/run", &[_]ty.TypeId{ty.BYTES}, ty.I64, .proc },
     };
     inline for (entries) |e| {
         var fs: [4]ty.Field = undefined;

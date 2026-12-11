@@ -4,11 +4,11 @@
 - Pure `[...]` prefix forms. Comments: `#` to EOL. Whitespace: space, tab, CR, LF.
 - A file, `lambda` body, or `cond`/`case` branch is a sequence of 1+ forms in a local scope; the last form is its return value.
 - All types go **last** across every form (`[x T]`, `[type Name T]`, `[vec len init T]`, `[cast x T]`, `[bits x T]`, `[restore bytes T]`, `[lambda [p T] ... RetT]`).
-- Literals: `nil` (`void`), `true`/`false` (`bool`), `-?[0-9]+` / `0x...` (int, default `i64`), `-?[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?` (float, default `f64`), `"..."` (`text`, `\n \r \t \\ \"`), `` `...` `` / `` ``...`` `` (nestable verbatim raw `text`, trimmed, zero escaping), `:name` (`symbol`).
+- Literals: `nil` (`void`), `true`/`false` (`bool`), `-?[0-9]+` / `0x...` (int, default `i64`), `-?[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?` (float, default `f64`), `"..."` (`bytes`, `\n \r \t \\ \"`), `` `...` `` / `` ``...`` `` (nestable verbatim source literals, trimmed, zero escaping; evaluates to `bytes`), `:name` (`symbol`).
 
 ## 2. Types
 - **Atoms**: `void`, `bool` (1-bit), `symbol` (32-bit interned ID), `i1`..`i64`, `u1`..`u64`, `f32`, `f64`, `handle`, `never`.
-- **Refs**: `text`, `any`, `?T` (explicit optional: `0` = `nil`, zero-overhead for refs), `[fn [P0 P1 ...] R]`.
+- **Refs**: `bytes` (built-in alias for `[list u8]`), `any`, `?T` (explicit optional: `0` = `nil`, zero-overhead for refs), `[fn [P0 P1 ...] R]`.
 - **Dynamic Arrays (`vec`)**: `[vec T]` — bit-packed `(len * bitWidth(T) + 7) / 8` bytes (`u1`/`bool` = 1 bit, `u8` = 1 B, `f64` = 8 B).
 - **Fixed Records & Tuples (`node`)**:
   - Positional: `[node T0 T1 ...]` (`N * 8` B slot array; 1-field `[node T0]` is valid)
@@ -25,7 +25,7 @@
   - Fixed positional: `[node e0 e1 ...]`
   - Fixed named: `[node :k0 e0 :k1 e1 ...]`
 - Access, Mutation & Deep Copy (all mutators return their mutated target `dst`/`obj`):
-  - Callable container indexing: `[x k0 k1 ...]` (`vec`/`text`: `u64`; fixed `node`: compile-time int or `:key`, compiled to 1 inline native load)
+  - Callable container indexing: `[x k0 k1 ...]` (`[list T]`/`bytes`: `u64`; fixed `node`: compile-time int or `:key`, compiled to 1 inline native load)
   - Path mutation: `[put x k0 ... val]` -> `x` (fixed `node` compiles to 1 inline native store; `[vec any]` checks acyclicity via `containsPtr`)
   - `[len x]` -> `u64`
   - `[copy dst dst_off src src_off count]` -> `dst` (overlap-safe, overflow-checked, acyclicity-checked on `[vec any]`)
@@ -34,11 +34,11 @@
   - Scalar: `+`, `-`, `*`, `/` (traps div0/overflow), `%`, `band`, `bor`, `bxor`, `shl`, `shr` (signed = arith, unsigned = logical; traps if `>= bits`), `=`, `<`, `<=` -> `bool`
   - SIMD (3-arg on `[vec f64|f32|i64|i32|u64|u32]`): `[+ dst a b]`, `[- dst a b]`, `[* dst a b]`, `[/ dst a b]` -> `dst`
 - Conversions:
-  - `[cast x T]` (checked numeric, `any` box/unbox, `symbol <-> text`, `text <-> [vec u8]` UTF-8 validated, `[cast fn text]` / `[cast handle text]` recovers exact `.elu` source)
+  - `[cast x T]` (checked numeric, `any` box/unbox, `symbol <-> bytes`, `[cast fn bytes]` / `[cast handle bytes]` recovers exact `.elu` source)
   - `[bits x T]` (equal-width non-ref scalar bitcast only)
 - Modules, Machines & Reflection:
   - `[import :pkg]` (resolves dependency `:pkg` from the nearest `pkg.elu`) / `[import :std :name]` / `[import :file "path.elu"]` (resolved relative to the importing file) / `[import :host :name]` (host requires grant; denied in `[spawn]`)
-  - `[spawn code env fuel bytes]` -> `handle` (compiles `code` `text` with `env` = `nil` or named `[node :k v ...]` and `0` ambient grants into an isolated child machine)
+  - `[spawn code env fuel bytes]` -> `handle` (compiles `code` `bytes` with `env` = `nil` or named `[node :k v ...]` and `0` ambient grants into an isolated child machine)
   - `[step child_handle quantum]` -> `[node :status symbol :val any]` (`:ready`, `:done`, `:failed`, `:yield`)
   - `[view val]` -> `[vec u8]` (unified `ELUG` v1 portable value graph, or live paused child machine snapshot when `val` is a `handle`)
   - `[restore bytes T]` -> `T` (or `any` if `T` omitted; restores a value graph, or resumes a paused child machine when `T` is `handle`)
@@ -49,8 +49,8 @@ Two-layer architecture: only leaf capability modules (`fs`, `net`, `sys`, `crypt
 - `iter`: `:range :fold :map :filter :find :zip :enumerate`
 - `list`: `:new :reserve :push :pop :to-vec :slice :reverse :binary-search`
 - `map`: `:new :get :set :remove` (auto-rehashing)
-- `bytes`: `:slice :concat :read-u32le :hex :base64 :base64url (each {:encode :decode})`
-- `text`: `:concat :starts-with :ends-with :find :format-int :parse-int :format-float :parse-float`
+- `bytes`: `:slice :read-u32le :hex :base64 :base64url (each {:encode :decode})` (variadic concatenation is built-in via `[join a b ...]` for any `[list T]` including `bytes`)
+- `text`: `:starts-with :ends-with :find :split :join-with :trim :format-int :parse-int :format-float :parse-float`
 - `json`: `:parse :stringify :null :bool :num :str :arr :obj :kind :as-bool :as-num :as-str :as-arr :as-obj :at :get` (plus compile-time types `:Value`, `:Entry`; strict RFC 8259, composed over `std/text`)
 - `math`: `:bnot :abs :min :max :clamp :floor :ceil :round :lerp :sqrt :hypot :exp :sin :cos :sum :product :mean :variance :dot :scale :random/new :random/next`
 - `crypto`: `:sha256 :random-bytes :fnv1a :siphash :constant-time-eq`
@@ -64,7 +64,7 @@ Two-layer architecture: only leaf capability modules (`fs`, `net`, `sys`, `crypt
 - `dev`: `:assert :test :run` (composed over `std/sys`; attach `:tests [node [node :name "..." :fn [lambda [] ... bool]]]` to any file for `elu test`)
 
 ## 5. Safety Model
-1. **Non-Moving Atomic-RC Memory & Acyclicity**: Each machine allocates from a budgeted, non-moving atomic-RC `Pool` with zero tracing/compacting GC. Every reference is deterministically released on overwrite, tail-loop reset, frame exit, or failure unwind (`Machine.close()` asserts `pool.used == 0`). `[vec any]` mutations (`put`/`copy`) enforce acyclicity via `containsPtr` (`InvalidReference`). `[bits x T]` is statically restricted to equal-width non-ref scalars; vec/text indexing and `copy` are overflow-checked; `text` is UTF-8 validated; host and extension resources share a generational handle table (`MAX_HANDLES = 4096`).
+1. **Non-Moving Atomic-RC Memory & Acyclicity**: Each machine allocates from a budgeted, non-moving atomic-RC `Pool` with zero tracing/compacting GC. Every reference is deterministically released on overwrite, tail-loop reset, frame exit, or failure unwind (`Machine.close()` asserts `pool.used == 0`). `[vec any]` mutations (`put`/`copy`) enforce acyclicity via `containsPtr` (`InvalidReference`). `[bits x T]` is statically restricted to equal-width non-ref scalars; list/bytes indexing and `copy` are overflow-checked; host and extension resources share a generational handle table (`MAX_HANDLES = 4096`).
 2. **Type & Arithmetic Soundness**: Division by zero, signed `minInt / -1`, shifts `>= bits`, out-of-range numeric casts, `any` tag mismatches, and invalid `[spawn]` targets trap cleanly.
 3. **Resource Bounds & Soft-Quantum Scheduling**: Total execution is bounded by `allowance.fuel` (monotonically sliced across child/parallel machines and enforced before dynamic operations and during graph traversal) and `allowance.bytes` (pool objects, `CodeUnit` slabs, frame slots, scratch buffers, and transactional metadata quota with rollback on exhaustion). Hard caps bound compiler nesting (`MAX_COMPILE_DEPTH = 128`), call depth (`4096`), slots per function (`255`), arity (`MAX_ARITY = 32`), handles (`MAX_HANDLES = 4096`), and checkpoint child nesting (`MAX_CHILD_DEPTH = 16`).
 4. **Deterministic Auto-Parallelism**: `par_group` dispatches `2..8` pure sibling calls across worker threads sharing the parent's non-moving `Pool` with carved local fuel slices only when mutable arguments are provably disjoint. Results and failure reasons follow strict left-to-right order, matching single-threaded execution (`max_workers = 0`).
@@ -74,6 +74,6 @@ Two-layer architecture: only leaf capability modules (`fs`, `net`, `sys`, `crypt
 
 ## 6. File-as-Node, Packages (`pkg.elu`) & Native Extensions
 - Any `.elu` file with top-level `:key val` fields compiles directly to a `[node ...]` (`[let]` bindings stay private locals; top-level `[type]` aliases are exported at compile time for `[let [:a :MyType] [import ...]]`; `[import]` compiles each module once per canonical origin in an isolated frame).
-- Containers (`node`, `vec`, `text`) are directly callable with path keys (`[bytes :base64url :encode]`, `[rows 0 :id]`); `[put obj k... val]` mutates by path; `[let [:a :b] mod]` destructures node fields and exported types.
+- Containers (`node`, `[list T]`, `bytes`) are directly callable with path keys (`[bytes :base64url :encode]`, `[rows 0 :id]`); `[put obj k... val]` mutates by path; `[let [:a :b] mod]` destructures node fields and exported types.
 - `pkg.elu` is a standard Elu file-as-node evaluated with `0` grants (`:name`, `:version`, `:entry`, optional `:build`, optional `:ext` library stem, and `:deps [node :dep [node :git "..." :rev "..."] ...]`, or `:path "..."` for local overrides).
 - Native extensions declare `:build` and `:ext` in their `pkg.elu` and are built and loaded automatically on `[import :name]` or `elu fetch` (entrypoint `bool elu_ext_init(const EluExtHost *host)` in `include/elu.h`; `[spawn]` sandboxes still inherit `0` grants).

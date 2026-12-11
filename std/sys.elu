@@ -1,7 +1,7 @@
 # std/sys.elu - Stdio, args, process execution, environment, and clocks
 [let h [import :host :sys]]
 :print        [h :write]
-:println      [lambda [s text] [[h :write] s] [[h :write] "\n"] void]
+:println      [lambda [s bytes] [[h :write] s] [[h :write] "\n"] void]
 :read-line    [h :read-line]
 :args         [h :args]
 :env          [h :env]

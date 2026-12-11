@@ -19,7 +19,7 @@ enum {
     ELU_TY_UNIT   = 0,
     ELU_TY_BOOL   = 1,
     ELU_TY_SYMBOL = 2,
-    ELU_TY_TEXT   = 3,
+    ELU_TY_BYTES  = 3,
     ELU_TY_NEVER  = 4,
     ELU_TY_ANY    = 5,
     ELU_TY_I64    = 6,
