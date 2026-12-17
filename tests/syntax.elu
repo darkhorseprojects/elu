@@ -1,0 +1,7 @@
+[import std.test]
+; UTF-8, comments, exported literals
+:msg "🌿;[]\n"
+:syntax [test.Test "syntax" [fn []
+  [assert [= [len msg] 8]]
+  [assert [= [get msg 7] 10]]
+  0]]

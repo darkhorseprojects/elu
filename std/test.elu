@@ -1,0 +1,5 @@
+:Test [type [node :name bytes :run [fn [] i64]]]
+:test.Test [fn [name bytes run [fn [] i64]] [node name run] Test]
+
+:assert [fn [ok bool] [if [= ok false] [trap]] void]
+:eq [fn [actual expected] [assert [= actual expected]] void]

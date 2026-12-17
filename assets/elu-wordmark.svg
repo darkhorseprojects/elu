@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3567 1509" role="img" aria-label="ELU">
+  <title>ELU</title>
+  <style>
+    svg { fill: #000; }
+    @media (prefers-color-scheme: dark) {
+      svg { fill: #fff; }
+    }
+  </style>
+  <path d="M0 1490H1033V1202H353V878H980V596H353V288H1034V0H0Z"/>
+  <path d="M1184 1490H2160V1202H1537V0H1184Z"/>
+  <path d="M2938 1509C3313 1509 3567 1294 3567 961V0H3214V932C3214 1089 3103 1201 2938 1201C2775 1201 2663 1089 2663 932V0H2310V961C2310 1294 2561 1509 2938 1509Z"/>
+</svg>

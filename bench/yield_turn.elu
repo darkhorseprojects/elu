@@ -1,0 +1,6 @@
+:main [fn []
+  [let i 0]
+  [while [< i 1000]
+    [yield i]
+    [set i [+ i 1]]]
+  i]

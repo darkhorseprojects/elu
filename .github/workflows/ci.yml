@@ -1,0 +1,106 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Check formatting and compiler structure
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          zig fmt --check src/ build.zig tests/ bench/
+          reducer=$(wc -l < src/core/reduce.zig)
+          total=$(find src -type f -name '*.zig' -exec cat {} + | wc -l)
+          echo "reduce.zig: $reducer lines; src: $total lines"
+          test "$reducer" -le 700
+          test "$total" -lt 3000
+          if grep -En '\b(extra|pending|changed)\b' src/core/syntax.zig; then exit 1; fi
+          if grep -Ern '\.(map|push|del)\b|^ +((map|push|del),)$' src/core; then exit 1; fi
+          awk '/try r.verify\(/ { verified=1 } /try P.plan\(/ { if (!verified) exit 1; planned=1 } END { if (!planned) exit 1 }' src/core/codegen/emit.zig
+      - name: Build and test Debug
+        run: |
+          zig build
+          zig build test --summary all
+          zig-out/bin/elu test tests/*.elu
+      - name: Build and test ReleaseSmall
+        run: |
+          zig build -Doptimize=ReleaseSmall
+          zig build test -Doptimize=ReleaseSmall --summary all
+          zig-out/bin/elu test tests/*.elu
+      - name: Check packages and formatter
+        if: runner.os != 'Windows'
+        run: tests/packages.sh
+      - name: Link and run C99 clients against the installed archive
+        if: runner.os == 'Linux'
+        run: |
+          for name in c_abi native; do
+            cc -std=c99 -Wall -Wextra -Werror -pedantic -Izig-out/include \
+              "tests/$name.c" zig-out/lib/libelu_core.a -o ".zig-cache/$name"
+            ".zig-cache/$name"
+          done
+      - name: Check benchmark results
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4
+          bench/run.sh
+
+  replay:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Install Linux user-mode emulators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+      - name: Build and execute all three Linux targets, then exchange ELUI images
+        shell: bash
+        run: |
+          targets=(x86_64 aarch64 riscv64)
+          for arch in "${targets[@]}"; do
+            target=$arch-linux-musl
+            dest=.zig-cache/$arch
+            zig build -Dtarget="$target" -Doptimize=ReleaseSmall -p "$dest"
+            for name in c_abi native; do
+              zig cc -target "$target" -std=c99 -Wall -Wextra -Werror -pedantic \
+                -I"$dest/include" "tests/$name.c" "$dest/lib/libelu_core.a" -o "$dest/$name"
+            done
+            runner=()
+            if [[ $arch != x86_64 ]]; then runner=("qemu-$arch"); fi
+            "${runner[@]}" "$dest/bin/elu" test tests/*.elu
+            "${runner[@]}" "$dest/native"
+            "${runner[@]}" "$dest/c_abi" "$dest/replay.elui"
+          done
+          for arch in "${targets[@]}"; do
+            dest=.zig-cache/$arch
+            cmp .zig-cache/x86_64/replay.elui "$dest/replay.elui"
+            runner=()
+            if [[ $arch != x86_64 ]]; then runner=("qemu-$arch"); fi
+            for source in "${targets[@]}"; do
+              if [[ $source == "$arch" ]]; then continue; fi
+              echo "ELUI: $source -> $arch"
+              "${runner[@]}" "$dest/c_abi" --restore ".zig-cache/$source/replay.elui"
+            done
+          done

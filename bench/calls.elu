@@ -1,0 +1,8 @@
+[let mix [fn [x] [^ [+ x 17] 31]]]
+:main [fn []
+  [let sum 0]
+  [let i 0]
+  [while [< i 100000]
+    [set sum [+ sum [mix i]]]
+    [set i [+ i 1]]]
+  sum]

@@ -1,0 +1,5 @@
+:abs [fn [n] [if [< n 0] [- 0 n] n]]
+:min [fn [a b] [if [< a b] a b]]
+:max [fn [a b] [if [> a b] a b]]
+:gcd [fn [a b] [if [= b 0] [abs a] [gcd b [% a b]]] i64]
+:square [fn [x f64] [* x x] f64]

@@ -1,0 +1,6 @@
+[import std.test]
+:tools [test.Test "tools" [fn []
+  [let input "[let x \"a;b\"] ; []\n"]
+  [assert [= [get input 7] 34]]
+  [assert [= [get input 9] 59]]
+  0]]

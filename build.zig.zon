@@ -1,0 +1,7 @@
+.{
+    .name = .elu,
+    .fingerprint = 0x587a71c1258f7d89,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "include", "std", "tests", "tools", "bench" },
+}
